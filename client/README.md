@@ -25,8 +25,8 @@ Il video arriva in H.264, che i browser (Chrome, Edge, Firefox) e l'app Electron
 ## Quanta memoria usa
 
 L'ultima riga delle *impostazioni* mostra la memoria usata in quel momento.
-Misurato su Linux, in release: circa **25 MB** in chat e **35 MB** in chiamata. L'app Electron
-ne usa qualche centinaio. L'interfaccia è disegnata via software apposta: con OpenGL la
+Misurato su Linux, in release: circa **28 MB** in chat, **35 MB** in chiamata, **47 MB** con una
+webcam in arrivo e **67 MB** guardando anche uno schermo condiviso. L'app Electron ne usa qualche centinaio. L'interfaccia è disegnata via software apposta: con OpenGL la
 memoria saliva a 170 MB, quasi tutti del driver grafico.
 Il server non cambia: il client nativo non gli aggiunge lavoro.
 
