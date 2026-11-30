@@ -4,6 +4,7 @@
 use crate::api;
 use crate::audio::{self, Shared};
 use crate::config::{self, Config};
+use crate::video;
 use crate::voice::{self, VCmd, VEvent};
 use crate::{AppWindow, ChanItem, MemberItem, MsgItem, VChanItem, VMemberItem};
 use chrono::{Datelike, Local, TimeZone};
@@ -49,8 +50,6 @@ pub enum Cmd {
     CreateInvite,
     /// Guardare (o smettere di guardare) lo schermo condiviso da una persona.
     Watch(i64, bool),
-    /// Clic su un riquadro video: lo mette in grande (o lo rimette nella fila).
-    TileClicked(String),
 }
 
 /// Eventi interni (risposte di task in parallelo).
@@ -490,6 +489,19 @@ impl Client {
         };
         let ready = self.voice_joined;
         let me_speaking = self.speaking.contains(&me);
+        // Riquadri video: webcam di chi l'ha accesa, schermi che stiamo guardando.
+        let mut streams = Vec::new();
+        if let (true, Some(ch)) = (self.voice_joined, self.voice_channel) {
+            for m in self.st.vmembers.iter().filter(|m| m.channel == ch && m.id != me) {
+                let name = self.display_name(m.id, &m.username);
+                if m.screen && self.watching.contains(&m.id) {
+                    streams.push((video::key(m.id, true), name.clone(), true));
+                }
+                if m.cam {
+                    streams.push((video::key(m.id, false), name, false));
+                }
+            }
+        }
         self.with_ui(move |ui| {
             let items: Vec<VChanItem> = chans
                 .into_iter()
@@ -508,6 +520,7 @@ impl Client {
             ui.set_voice_name(name.into());
             ui.set_voice_note(note.into());
             ui.set_me_speaking(me_speaking);
+            video::set_streams(streams);
         });
     }
 
@@ -751,6 +764,8 @@ impl Client {
                         }
                     }
                 }
+                let sharing: HashSet<i64> = self.st.vmembers.iter().filter(|m| m.screen).map(|m| m.id).collect();
+                self.watching.retain(|id| sharing.contains(id));
                 self.st.remember_voice(self.voice_channel);
                 self.push_voice();
             }
@@ -816,6 +831,7 @@ impl Client {
         self.voice_channel = None;
         self.voice_joined = false;
         self.speaking.clear();
+        self.watching.clear();
         self.shared.mixer().clear();
         self.push_voice();
     }
@@ -846,25 +862,30 @@ impl Client {
         let input = self.cfg.input_device.clone();
         let output = self.cfg.output_device.clone();
         for (id, vol) in &self.cfg.volumes {
-            shared.mixer().set_gain(*id, *vol as f32 / 100.0);
+            let g = *vol as f32 / 100.0;
+            shared.mixer().set_gain(*id, g);
+            shared.mixer().set_gain(*id + audio::SCREEN_AUDIO, g);
         }
         tokio::spawn(async move {
-            let r = voice::start(ice, shared, input, output, vtx).await;
+            let r = voice::start(ice, shared, input, output, vtx, video::sink()).await;
             let _ = ev.send(Ev::VoiceStarted(gen, r));
         });
         self.push_voice();
     }
 
+    /// Il browser manda lo schermo solo a chi lo sta guardando: glielo diciamo noi.
     fn set_watch(&mut self, id: i64, on: bool) {
+        if !self.voice_joined {
+            return;
+        }
         if on {
             self.watching.insert(id);
         } else {
             self.watching.remove(&id);
         }
+        self.send_ws(json!({ "t": "signal", "to": id, "data": { "watch": on } }));
         self.push_voice();
     }
-
-    fn tile_clicked(&mut self, _key: String) {}
 
     // ---------- azioni ----------
 
@@ -959,6 +980,7 @@ impl Client {
                 }
                 self.cfg.save();
                 self.shared.mixer().set_gain(id, v as f32 / 100.0);
+                self.shared.mixer().set_gain(id + audio::SCREEN_AUDIO, v as f32 / 100.0);
                 self.push_voice();
             }
             Cmd::CycleInput(d) | Cmd::CycleOutput(d) => {
@@ -970,7 +992,6 @@ impl Client {
                 });
             }
             Cmd::Watch(id, on) => self.set_watch(id, on),
-            Cmd::TileClicked(key) => self.tile_clicked(key),
             Cmd::CreateInvite => {
                 let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
                 let ev = self.ev.clone();

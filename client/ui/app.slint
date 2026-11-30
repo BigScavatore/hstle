@@ -302,19 +302,22 @@ component Stage inherits Rectangle {
     in property <bool> has-main;
     callback tile-clicked(string);
     background: #141414;
+    min-height: 240px;
     VerticalLayout {
         padding: 10px;
         spacing: 10px;
         if root.has-main: VideoTile {
             vertical-stretch: 1;
+            min-height: 160px;
             tile: root.main-tile;
             big: true;
             clicked => { root.tile-clicked(root.main-tile.key); }
         }
-        HorizontalLayout {
+        if root.tiles.length > 0: HorizontalLayout {
             spacing: 10px;
             vertical-stretch: root.has-main ? 0 : 1;
-            height: root.has-main && root.tiles.length > 0 ? 110px : root.has-main ? 0px : self.preferred-height;
+            min-height: root.has-main ? 110px : 160px;
+            max-height: root.has-main ? 110px : 10000px;
             for t in root.tiles: VideoTile {
                 tile: t;
                 horizontal-stretch: 1;
@@ -766,6 +769,7 @@ export component AppWindow inherits Window {
             }
             chat := ChatView {
                 vertical-stretch: 2;
+                min-height: 200px;
                 messages: root.messages;
                 can-send: root.can-send;
                 chan-name: root.chan-name;
