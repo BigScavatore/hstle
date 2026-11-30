@@ -5,6 +5,8 @@ use crate::api;
 use crate::audio::{self, Shared};
 use crate::config::{self, Config};
 use crate::media;
+use crate::sounds::{self, Sound};
+use crate::sysaudio;
 use crate::video;
 use crate::voice::{self, VCmd, VEvent};
 use crate::{AppWindow, ChanItem, MemberItem, MsgItem, VChanItem, VMemberItem};
@@ -45,7 +47,16 @@ pub enum Cmd {
     ToggleMute,
     ToggleDeaf,
     ToggleNoise,
-    PeerVolume(i64, i32),
+    /// Volume (0-200) della voce di una persona, o dell'audio della sua stream.
+    PeerVolume(i64, i32, bool),
+    /// Tasto destro su un riquadro video: apre il menu di quella persona.
+    TileMenu(i64, f32, f32),
+    /// Il menu di una persona è stato aperto.
+    MenuOpened(i64),
+    ToggleSounds,
+    ToggleShareAudio,
+    /// Lo zoom è cambiato (lo applica l'interfaccia): va solo salvato.
+    SaveZoom(f32),
     CycleInput(i32),
     CycleOutput(i32),
     CreateInvite,
@@ -74,7 +85,10 @@ enum Ev {
     Avatar(i64, i64, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
     Sources(Vec<media::SourceInfo>),
     CamStarted(u64, Result<media::Capture, String>),
-    ScreenStarted(u64, Result<media::Capture, String>),
+    /// Schermo avviato, con l'audio del computer se richiesto (Err = non partito).
+    ScreenStarted(u64, Result<media::Capture, String>, Option<Result<sysaudio::SysAudio, String>>),
+    /// Audio del computer acceso durante una condivisione già in corso.
+    ScreenAudio(u64, Result<sysaudio::SysAudio, String>),
     ProfileNote(String),
 }
 
@@ -162,7 +176,7 @@ struct State {
     vstate_v: u64,
     /// Chi era nel nostro canale vocale all'ultimo aggiornamento (per capire chi è uscito).
     prev_voice: HashSet<i64>,
-    ice: Vec<String>,
+    ice: Vec<voice::IceServer>,
 }
 
 struct Client {
@@ -188,7 +202,13 @@ struct Client {
     avatar_ver: HashMap<i64, i64>,
     cam: Option<media::Capture>,
     screen: Option<media::Capture>,
+    /// Audio del computer mandato insieme allo schermo.
+    screen_audio: Option<sysaudio::SysAudio>,
     sources: Vec<media::SourceInfo>,
+    /// Impostazioni cambiate ma non ancora scritte su disco (i cursori del volume ne mandano tante).
+    cfg_dirty: bool,
+    /// Persona dell'ultimo menu aperto col tasto destro (per tenerlo aggiornato).
+    menu_id: Option<i64>,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -215,7 +235,10 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         avatar_ver: HashMap::new(),
         cam: None,
         screen: None,
+        screen_audio: None,
         sources: Vec::new(),
+        cfg_dirty: false,
+        menu_id: None,
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
@@ -228,13 +251,22 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
                 Some(cmd) => c.on_cmd(cmd),
-                None => break,
+                None => {
+                if c.cfg_dirty { c.cfg.save(); }
+                break;
+            }
             },
             Some(ev) = ev_rx.recv() => c.on_ev(ev),
             _ = tick.tick() => {
                 n = n.wrapping_add(1);
                 c.update_speaking();
-                if n % 13 == 0 { c.update_memory(); }
+                if n.is_multiple_of(13) {
+                    c.update_memory();
+                    if c.cfg_dirty {
+                        c.cfg_dirty = false;
+                        c.cfg.save();
+                    }
+                }
             }
             _ = async { tokio::time::sleep_until(reconnect.unwrap()).await }, if reconnect.is_some() => {
                 c.reconnect_at = None;
@@ -298,7 +330,20 @@ impl Client {
         let noise = self.cfg.noise();
         let inp = dev_label(&self.cfg.input_device);
         let out = dev_label(&self.cfg.output_device);
+        let sounds = self.cfg.sounds();
+        let share_audio = self.cfg.share_audio();
         self.with_ui(move |ui| {
+            ui.set_sounds(sounds);
+            ui.set_share_audio(share_audio);
+            ui.set_share_audio_supported(sysaudio::supported());
+            ui.set_share_audio_note(
+                if sysaudio::excludes_call() {
+                    "quello che senti tu, tranne le voci della chiamata"
+                } else {
+                    "tutto quello che esce dalle casse, comprese le voci della chiamata: chi guarda sentirà anche sé stesso"
+                }
+                .into(),
+            );
             ui.set_host(server.trim_start_matches("https://").trim_start_matches("http://").into());
             ui.set_server(server.into());
             ui.set_username(user.into());
@@ -479,6 +524,39 @@ impl Client {
         });
     }
 
+    fn vmember_item(&self, m: &VMember) -> VMemberItem {
+        let name = self.display_name(m.id, &m.username);
+        VMemberItem {
+            id: m.id as i32,
+            letter: letter(&name),
+            color: self.name_color(m.id),
+            name: name.into(),
+            me: m.id == self.me_id(),
+            muted: m.muted,
+            deaf: m.deaf,
+            speaking: self.speaking.contains(&m.id),
+            cam: m.cam,
+            screen: m.screen,
+            watching: self.watching.contains(&m.id),
+            volume: self.cfg.volumes.get(&m.id).copied().unwrap_or(100),
+            stream_volume: self.cfg.stream_volumes.get(&m.id).copied().unwrap_or(100),
+            together: self.voice_joined && self.voice_channel == Some(m.channel),
+        }
+    }
+
+    /// Suono di entrata/uscita: nella chiamata passa dal mixer, fuori apre l'uscita apposta.
+    fn play(&self, sound: Sound) {
+        if !self.cfg.sounds() {
+            return;
+        }
+        let pcm = sounds::pcm(sound);
+        if self.voice.is_some() {
+            self.shared.mixer().play_effect(&pcm);
+        } else {
+            audio::play_standalone(pcm, self.cfg.output_device.clone());
+        }
+    }
+
     fn push_voice(&self) {
         let me = self.me_id();
         let chans: Vec<(i32, String, bool, Vec<VMemberItem>)> = self
@@ -491,20 +569,7 @@ impl Client {
                     .vmembers
                     .iter()
                     .filter(|m| m.channel == vc.id)
-                    .map(|m| VMemberItem {
-                        id: m.id as i32,
-                        letter: letter(&self.display_name(m.id, &m.username)),
-                        color: self.name_color(m.id),
-                        name: self.display_name(m.id, &m.username).into(),
-                        me: m.id == me,
-                        muted: m.muted,
-                        deaf: m.deaf,
-                        speaking: self.speaking.contains(&m.id),
-                        cam: m.cam,
-                        screen: m.screen,
-                        watching: self.watching.contains(&m.id),
-                        volume: self.cfg.volumes.get(&m.id).copied().unwrap_or(100),
-                    })
+                    .map(|m| self.vmember_item(m))
                     .collect();
                 let joined = self.voice_joined && self.voice_channel == Some(vc.id);
                 (vc.id as i32, vc.name.clone(), joined, members)
@@ -529,21 +594,25 @@ impl Client {
         let mut streams = Vec::new();
         if self.voice_joined {
             if self.screen.is_some() {
-                streams.push((video::key(me, true), "tu".to_string(), true));
+                streams.push((me, "tu".to_string(), true));
             }
             if self.cam.is_some() {
-                streams.push((video::key(me, false), "tu".to_string(), false));
+                streams.push((me, "tu".to_string(), false));
             }
         }
         let (cam_on, screen_on) = (self.cam.is_some(), self.screen.is_some());
+        let menu_item = self
+            .menu_id
+            .and_then(|id| self.st.vmembers.iter().find(|m| m.id == id))
+            .map(|m| self.vmember_item(m));
         if let (true, Some(ch)) = (self.voice_joined, self.voice_channel) {
             for m in self.st.vmembers.iter().filter(|m| m.channel == ch && m.id != me) {
                 let name = self.display_name(m.id, &m.username);
                 if m.screen && self.watching.contains(&m.id) {
-                    streams.push((video::key(m.id, true), name.clone(), true));
+                    streams.push((m.id, name.clone(), true));
                 }
                 if m.cam {
-                    streams.push((video::key(m.id, false), name, false));
+                    streams.push((m.id, name, false));
                 }
             }
         }
@@ -568,6 +637,11 @@ impl Client {
             ui.set_cam_on(cam_on);
             ui.set_screen_on(screen_on);
             video::set_streams(streams);
+            if let Some(item) = menu_item {
+                if ui.get_menu_member().id == item.id {
+                    ui.set_menu_member(item);
+                }
+            }
         });
     }
 
@@ -592,7 +666,8 @@ impl Client {
             .mixer()
             .levels()
             .into_iter()
-            .filter(|(_, l)| *l > THRESHOLD)
+            // solo le voci: l'audio delle stream cambia di continuo e non è "parlare"
+            .filter(|(id, l)| *id >= 0 && *id < audio::SCREEN_AUDIO && *l > THRESHOLD)
             .map(|(id, _)| id)
             .collect();
         if self.shared.my_level() > THRESHOLD {
@@ -677,7 +752,7 @@ impl Client {
                 self.ready = true;
                 self.retry = 0;
                 self.st.me = serde_json::from_value(parse("user")).ok();
-                self.st.ice = ice_urls(&parse("ice"));
+                self.st.ice = ice_servers(&parse("ice"));
                 let server = self.cfg.server.clone();
                 let who = self.st.me.as_ref().map(|u| u.username.clone()).unwrap_or_default();
                 let me_id = self.me_id();
@@ -812,6 +887,14 @@ impl Client {
                         for id in self.st.prev_voice.difference(&here) {
                             session.send(VCmd::Remove(*id));
                         }
+                        let me = self.me_id();
+                        let left = self.st.prev_voice.difference(&here).any(|id| *id != me);
+                        let came = here.difference(&self.st.prev_voice).any(|id| *id != me);
+                        if came {
+                            self.play(Sound::Join);
+                        } else if left {
+                            self.play(Sound::Leave);
+                        }
                     }
                 }
                 let sharing: HashSet<i64> = self.st.vmembers.iter().filter(|m| m.screen).map(|m| m.id).collect();
@@ -833,7 +916,12 @@ impl Client {
                 }
                 self.st.remember_voice(self.voice_channel);
                 self.send_meta();
-                self.status("in chiamata", false);
+                self.play(Sound::Join);
+                let note = match &self.voice {
+                    Some(v) if v.relayed => "in chiamata (relè TURN disponibile)",
+                    _ => "in chiamata",
+                };
+                self.status(note, false);
                 self.push_voice();
             }
             "voice_error" | "voice_kicked" => {
@@ -874,11 +962,13 @@ impl Client {
     }
 
     fn stop_voice(&mut self, tell_server: bool) {
+        let was_in = self.voice_joined;
         if tell_server && self.voice_joined {
             self.send_ws(json!({ "t": "voice_leave" }));
         }
         self.voice_gen += 1;
         self.cam = None;
+        self.screen_audio = None;
         self.screen = None;
         self.voice = None;
         self.voice_channel = None;
@@ -886,6 +976,9 @@ impl Client {
         self.speaking.clear();
         self.watching.clear();
         self.shared.mixer().clear();
+        if was_in {
+            self.play(Sound::Leave);
+        }
         self.push_voice();
     }
 
@@ -915,9 +1008,10 @@ impl Client {
         let input = self.cfg.input_device.clone();
         let output = self.cfg.output_device.clone();
         for (id, vol) in &self.cfg.volumes {
-            let g = *vol as f32 / 100.0;
-            shared.mixer().set_gain(*id, g);
-            shared.mixer().set_gain(*id + audio::SCREEN_AUDIO, g);
+            shared.mixer().set_gain(*id, *vol as f32 / 100.0);
+        }
+        for (id, vol) in &self.cfg.stream_volumes {
+            shared.mixer().set_gain(*id + audio::SCREEN_AUDIO, *vol as f32 / 100.0);
         }
         tokio::spawn(async move {
             let r = voice::start(ice, shared, input, output, vtx, video::sink()).await;
@@ -983,6 +1077,7 @@ impl Client {
     }
 
     fn toggle_screen(&mut self) {
+        self.screen_audio = None;
         if self.screen.take().is_some() {
             self.shared.screen_watchers.store(0, Ordering::Relaxed);
             self.send_meta();
@@ -1015,10 +1110,13 @@ impl Client {
             self.voice_gen,
             src.target.clone(),
         );
+        let sa_tx = session.screen_audio_tx.clone();
+        let with_audio = self.cfg.share_audio() && sysaudio::supported();
         self.status("avvio la condivisione...", false);
         tokio::task::spawn_blocking(move || {
-            let r = media::start_screen(me, target, shared, tx, video::sink());
-            let _ = ev.send(Ev::ScreenStarted(gen, r));
+            let r = media::start_screen(me, target, shared.clone(), tx, video::sink());
+            let a = (with_audio && r.is_ok()).then(|| sysaudio::start(shared, sa_tx));
+            let _ = ev.send(Ev::ScreenStarted(gen, r, a));
         });
     }
 
@@ -1120,17 +1218,56 @@ impl Client {
                 self.cfg.save();
                 self.with_ui(move |ui| ui.set_noise(on));
             }
-            Cmd::PeerVolume(id, delta) => {
-                let v = (self.cfg.volumes.get(&id).copied().unwrap_or(100) + delta).clamp(0, 200);
-                if v == 100 {
-                    self.cfg.volumes.remove(&id);
-                } else {
-                    self.cfg.volumes.insert(id, v);
+            Cmd::PeerVolume(id, v, stream) => {
+                let v = v.clamp(0, 200);
+                let map = if stream { &mut self.cfg.stream_volumes } else { &mut self.cfg.volumes };
+                if map.get(&id).copied().unwrap_or(100) == v {
+                    return;
                 }
-                self.cfg.save();
-                self.shared.mixer().set_gain(id, v as f32 / 100.0);
-                self.shared.mixer().set_gain(id + audio::SCREEN_AUDIO, v as f32 / 100.0);
+                if v == 100 {
+                    map.remove(&id);
+                } else {
+                    map.insert(id, v);
+                }
+                self.cfg_dirty = true;
+                let key = if stream { id + audio::SCREEN_AUDIO } else { id };
+                self.shared.mixer().set_gain(key, v as f32 / 100.0);
                 self.push_voice();
+            }
+            Cmd::MenuOpened(id) => self.menu_id = Some(id),
+            Cmd::TileMenu(id, x, y) => {
+                let Some(m) = self.st.vmembers.iter().find(|m| m.id == id && id != self.me_id()) else { return };
+                let item = self.vmember_item(m);
+                self.with_ui(move |ui| ui.invoke_open_member_menu(item, x, y));
+            }
+            Cmd::ToggleSounds => {
+                let on = !self.cfg.sounds();
+                self.cfg.sounds = Some(on);
+                self.cfg.save();
+                self.with_ui(move |ui| ui.set_sounds(on));
+            }
+            Cmd::ToggleShareAudio => {
+                let on = !self.cfg.share_audio();
+                self.cfg.share_audio = Some(on);
+                self.cfg.save();
+                self.with_ui(move |ui| ui.set_share_audio(on));
+                // anche a condivisione già partita
+                if self.screen.is_some() {
+                    self.screen_audio = None;
+                    if on {
+                        if let Some(session) = self.voice.as_ref() {
+                            let (shared, tx, ev, gen) =
+                                (self.shared.clone(), session.screen_audio_tx.clone(), self.ev.clone(), self.voice_gen);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = ev.send(Ev::ScreenAudio(gen, sysaudio::start(shared, tx)));
+                            });
+                        }
+                    }
+                }
+            }
+            Cmd::SaveZoom(z) => {
+                self.cfg.zoom = Some(z);
+                self.cfg_dirty = true;
             }
             Cmd::CycleInput(d) | Cmd::CycleOutput(d) => {
                 let input = matches!(cmd, Cmd::CycleInput(_));
@@ -1277,7 +1414,16 @@ impl Client {
                 self.sources = list;
                 self.with_ui(move |ui| ui.set_share_sources(ModelRc::new(VecModel::from(items))));
             }
-            Ev::CamStarted(gen, r) | Ev::ScreenStarted(gen, r) if gen != self.voice_gen => drop(r),
+            Ev::CamStarted(gen, r) if gen != self.voice_gen => drop(r),
+            Ev::ScreenStarted(gen, r, a) if gen != self.voice_gen => drop((r, a)),
+            Ev::ScreenAudio(gen, a) => {
+                if gen == self.voice_gen && self.screen.is_some() {
+                    match a {
+                        Ok(a) => self.screen_audio = Some(a),
+                        Err(e) => self.status(e, true),
+                    }
+                }
+            }
             Ev::CamStarted(_, r) => match r {
                 Ok(c) => {
                     self.cam = Some(c);
@@ -1287,10 +1433,17 @@ impl Client {
                 }
                 Err(e) => self.status(e, true),
             },
-            Ev::ScreenStarted(_, r) => match r {
+            Ev::ScreenStarted(_, r, a) => match r {
                 Ok(c) => {
                     self.screen = Some(c);
-                    self.status("stai condividendo lo schermo", false);
+                    match a {
+                        Some(Ok(a)) => {
+                            self.screen_audio = Some(a);
+                            self.status("stai condividendo schermo e audio", false);
+                        }
+                        Some(Err(e)) => self.status(format!("schermo condiviso, audio no: {e}"), true),
+                        None => self.status("stai condividendo lo schermo", false),
+                    }
                     self.send_meta();
                     self.push_voice();
                 }
@@ -1336,18 +1489,20 @@ fn dev_label(name: &str) -> String {
     }
 }
 
-/// Dal formato dei browser (`[{urls: [...]}]`) a un semplice elenco di indirizzi.
-fn ice_urls(v: &Value) -> Vec<String> {
+/// Dal formato dei browser (`[{urls, username, credential}]`) ai server ICE del client.
+fn ice_servers(v: &Value) -> Vec<voice::IceServer> {
     let mut out = Vec::new();
     for s in v.as_array().into_iter().flatten() {
-        match s.get("urls") {
-            Some(Value::String(u)) => out.push(u.clone()),
-            Some(Value::Array(a)) => out.extend(a.iter().filter_map(|u| u.as_str().map(str::to_string))),
-            _ => {}
-        }
+        let urls: Vec<String> = match s.get("urls") {
+            Some(Value::String(u)) => vec![u.clone()],
+            Some(Value::Array(a)) => a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect(),
+            _ => continue,
+        };
+        let text = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        out.push(voice::IceServer { urls, username: text("username"), credential: text("credential") });
     }
     if out.is_empty() {
-        out.push("stun:stun.l.google.com:19302".into());
+        out.push(voice::IceServer { urls: vec!["stun:stun.l.google.com:19302".into()], ..Default::default() });
     }
     out
 }

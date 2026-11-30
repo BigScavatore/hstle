@@ -74,6 +74,7 @@ fn decode_loop(
 
 struct Stream {
     key: String,
+    uid: i64,
     name: String,
     screen: bool,
     img: Option<Image>,
@@ -97,6 +98,7 @@ pub fn key(id: i64, screen: bool) -> String {
 fn tile_of(s: &Stream) -> Tile {
     Tile {
         key: s.key.clone().into(),
+        uid: s.uid as i32,
         name: s.name.clone().into(),
         screen: s.screen,
         frame: s.img.clone().unwrap_or_default(),
@@ -145,11 +147,12 @@ impl VideoUi {
     }
 }
 
-/// Quali riquadri devono esserci: (chiave, nome, è lo schermo?).
-pub fn set_streams(list: Vec<(String, String, bool)>) {
+/// Quali riquadri devono esserci: (persona, nome, è lo schermo?).
+pub fn set_streams(list: Vec<(i64, String, bool)>) {
     with(|v| {
         let mut new: Vec<Stream> = Vec::with_capacity(list.len());
-        for (key, name, screen) in list {
+        for (uid, name, screen) in list {
+            let key = key(uid, screen);
             let img = v
                 .streams
                 .iter_mut()
@@ -159,7 +162,14 @@ pub fn set_streams(list: Vec<(String, String, bool)>) {
             if screen && img.is_none() && v.focus.is_none() && !v.streams.iter().any(|s| s.key == key) {
                 v.focus = Some(key.clone());
             }
-            new.push(Stream { key, name, screen, img });
+            new.push(Stream { key, uid, name, screen, img });
+        }
+        // Se non è cambiato niente non si tocca l'interfaccia (riquadri e menu restano come sono).
+        let same = new.len() == v.streams.len()
+            && new.iter().zip(&v.streams).all(|(a, b)| a.key == b.key && a.name == b.name);
+        if same {
+            v.streams = new;
+            return;
         }
         v.streams = new;
         v.rebuild();

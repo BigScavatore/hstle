@@ -1,6 +1,6 @@
 import { ScrollView, ListView } from "std-widgets.slint";
 export { Avatars } from "theme.slint";
-import { T, Avatars, IconBtn, SectionLabel, NavRow, Avatar, Btn, Toggle, Link, Field } from "theme.slint";
+import { T, Avatars, IconBtn, SectionLabel, NavRow, Avatar, Btn, Toggle, Link, Field, VolSlider } from "theme.slint";
 
 export struct ChanItem { id: int, name: string, active: bool, unread: bool }
 export struct MsgItem {
@@ -32,10 +32,14 @@ export struct VMemberItem {
     screen: bool,
     watching: bool,
     volume: int,
+    // volume dell'audio della sua condivisione schermo
+    stream-volume: int,
+    // siamo nello stesso canale vocale
+    together: bool,
 }
 export struct VChanItem { id: int, name: string, joined: bool, members: [VMemberItem] }
 export struct MemberItem { id: int, name: string, letter: string, color: color, online: bool, bio: string }
-export struct Tile { key: string, name: string, screen: bool, frame: image, live: bool }
+export struct Tile { key: string, uid: int, name: string, screen: bool, frame: image, live: bool }
 export struct ShareSource { index: int, name: string, screen: bool }
 
 // ---------------------------------------------------------------- accesso
@@ -138,7 +142,7 @@ component Sidebar inherits Rectangle {
     callback toggle-mute();
     callback toggle-deaf();
     callback open-settings();
-    callback peer-volume(int, int);
+    callback member-menu(VMemberItem, length, length);
     callback watch(int, bool);
     callback toggle-cam();
     callback toggle-screen();
@@ -195,7 +199,14 @@ component Sidebar inherits Rectangle {
                         height: 30px;
                         border-radius: 4px;
                         background: row.has-hover ? T.hover : transparent;
-                        row := TouchArea {}
+                        // tasto destro: volume, volume della stream, guarda
+                        row := TouchArea {
+                            pointer-event(e) => {
+                                if e.button == PointerEventButton.right && e.kind == PointerEventKind.up && !m.me {
+                                    root.member-menu(m, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
+                        }
                         HorizontalLayout {
                             padding-left: 30px;
                             padding-right: 6px;
@@ -221,12 +232,7 @@ component Sidebar inherits Rectangle {
                             if m.cam: Image { source: @image-url("icons/video.svg"); width: 14px; colorize: T.dim; }
                             if m.deaf: Image { source: @image-url("icons/headphones-off.svg"); width: 14px; colorize: T.bad; }
                             if m.muted && !m.deaf: Image { source: @image-url("icons/mic-off.svg"); width: 14px; colorize: T.bad; }
-                            if row.has-hover && v.joined && !m.me: HorizontalLayout {
-                                spacing: 3px;
-                                Link { text: "−"; font-size: 14px; vertical-alignment: center; clicked => { root.peer-volume(m.id, -10); } }
-                                Text { text: m.volume + "%"; color: T.dim; font-size: 11px; vertical-alignment: center; }
-                                Link { text: "+"; font-size: 14px; vertical-alignment: center; clicked => { root.peer-volume(m.id, 10); } }
-                            }
+                            if !m.me && m.volume != 100: Text { text: m.volume + "%"; color: T.dim; font-size: 10px; vertical-alignment: center; }
                         }
                     }
                 }
@@ -284,6 +290,7 @@ component VideoTile inherits Rectangle {
     in property <Tile> tile;
     in property <bool> big;
     callback clicked();
+    callback menu(int, length, length);
     background: #000000;
     border-radius: 6px;
     clip: true;
@@ -303,7 +310,15 @@ component VideoTile inherits Rectangle {
         background: #000000aa;
         label := Text { text: (root.tile.screen ? "schermo · " : "") + root.tile.name; color: T.head; font-size: 12px; }
     }
-    TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
+                root.menu(root.tile.uid, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
 }
 
 component Stage inherits Rectangle {
@@ -311,6 +326,7 @@ component Stage inherits Rectangle {
     in property <Tile> main-tile;
     in property <bool> has-main;
     callback tile-clicked(string);
+    callback tile-menu(int, length, length);
     background: #141414;
     min-height: 240px;
     VerticalLayout {
@@ -322,6 +338,7 @@ component Stage inherits Rectangle {
             tile: root.main-tile;
             big: true;
             clicked => { root.tile-clicked(root.main-tile.key); }
+            menu(id, x, y) => { root.tile-menu(id, x, y); }
         }
         if root.tiles.length > 0: HorizontalLayout {
             spacing: 10px;
@@ -332,6 +349,7 @@ component Stage inherits Rectangle {
                 tile: t;
                 horizontal-stretch: 1;
                 clicked => { root.tile-clicked(t.key); }
+                menu(id, x, y) => { root.tile-menu(id, x, y); }
             }
         }
     }
@@ -552,6 +570,10 @@ component SettingsView inherits Rectangle {
     in property <bool> can-invite;
     in property <string> invite-code;
     in property <string> memory;
+    in property <int> zoom-percent: 100;
+    in property <bool> sounds: true;
+    callback zoom-step(int);
+    callback toggle-sounds();
     callback toggle-noise();
     callback cycle-input(int);
     callback cycle-output(int);
@@ -669,6 +691,42 @@ component SettingsView inherits Rectangle {
                     }
                 }
                 Text { text: "Un dispositivo nuovo si usa dalla prossima volta che entri in un canale vocale. L'eco non viene ancora cancellata: meglio le cuffie."; color: T.dim; font-size: 12px; wrap: word-wrap; }
+                Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: T.field;
+                    HorizontalLayout {
+                        padding: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Suoni di entrata e uscita"; color: T.head; }
+                            Text { text: "quando qualcuno entra o esce dal tuo canale vocale"; color: T.dim; font-size: 12px; }
+                        }
+                        Toggle { on: root.sounds; y: (parent.height - self.height) / 2; toggled => { root.toggle-sounds(); } }
+                    }
+                }
+                Rectangle { height: 16px; }
+                SectionLabel { text: "ASPETTO"; }
+                Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: T.field;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Zoom dell'interfaccia"; color: T.head; }
+                            Text { text: "anche con Ctrl + e Ctrl − (Ctrl 0 per tornare al 100%)"; color: T.dim; font-size: 12px; overflow: elide; }
+                        }
+                        Btn { text: "−"; y: (parent.height - self.height) / 2; clicked => { root.zoom-step(-1); } }
+                        Text { text: root.zoom-percent + "%"; color: T.title; vertical-alignment: center; min-width: 48px; horizontal-alignment: center; }
+                        Btn { text: "+"; y: (parent.height - self.height) / 2; clicked => { root.zoom-step(1); } }
+                        Btn { text: "100%"; y: (parent.height - self.height) / 2; clicked => { root.zoom-step(0); } }
+                    }
+                }
                 Rectangle { height: 16px; }
                 SectionLabel { text: "ACCOUNT"; }
                 Text { text: root.account; color: T.text; wrap: word-wrap; }
@@ -700,8 +758,9 @@ export component AppWindow inherits Window {
     default-font-size: 14px;
     preferred-width: 1240px;
     preferred-height: 780px;
-    min-width: 860px;
-    min-height: 520px;
+    // piccoli: con lo zoom al 200% la finestra minima raddoppia
+    min-width: 600px;
+    min-height: 420px;
 
     // --- stato impostato da Rust ---
     in-out property <string> page: "login"; // login | chat
@@ -755,6 +814,18 @@ export component AppWindow inherits Window {
     in property <[Tile]> tiles;
     in property <Tile> main-tile;
     in property <bool> has-main;
+    in property <int> zoom-percent: 100;
+    in property <bool> sounds: true;
+    in property <bool> share-audio;
+    in property <bool> share-audio-supported;
+    in property <string> share-audio-note;
+
+    // menu del tasto destro su una persona della chiamata
+    in-out property <VMemberItem> menu-member;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <int> menu-volume: 100;
+    property <int> menu-stream-volume: 100;
 
     // --- azioni verso Rust ---
     callback login(string, string, string, string, bool);
@@ -768,7 +839,14 @@ export component AppWindow inherits Window {
     callback toggle-mute();
     callback toggle-deaf();
     callback toggle-noise();
-    callback peer-volume(int, int);
+    // (persona, volume 0-200, è l'audio della stream?)
+    callback peer-volume(int, int, bool);
+    callback tile-menu(int, length, length);
+    // il menu di una persona è aperto: Rust lo tiene aggiornato (per esempio se inizia a condividere)
+    callback menu-opened(int);
+    callback zoom-step(int);
+    callback toggle-sounds();
+    callback toggle-share-audio();
     callback cycle-input(int);
     callback cycle-output(int);
     callback create-invite();
@@ -783,168 +861,275 @@ export component AppWindow inherits Window {
     callback clear-avatar();
 
     public function scroll-bottom() { chat.scroll-bottom(); }
-
-    if root.page == "login": LoginView {
-        server <=> root.server;
-        username <=> root.username;
-        password <=> root.password;
-        invite <=> root.invite;
-        register-mode <=> root.register-mode;
-        error: root.error;
-        busy: root.busy;
-        status: root.status;
-        submit => { root.login(root.server, root.username, root.password, root.invite, root.register-mode); }
+    public function open-member-menu(m: VMemberItem, x: length, y: length) {
+        root.menu-member = m;
+        root.menu-volume = m.volume;
+        root.menu-stream-volume = m.stream-volume;
+        root.menu-x = x;
+        root.menu-y = y;
+        root.menu-opened(m.id);
+        member-menu.show();
     }
 
-    HorizontalLayout {
-        visible: root.page != "login";
-        Sidebar {
-            me-name: root.me-name;
-            me-letter: root.me-letter;
-            me-speaking: root.me-speaking;
-            me-id: root.me-id;
-            cam-on: root.cam-on;
-            screen-on: root.screen-on;
-            toggle-cam => { root.toggle-cam(); }
-            toggle-screen => { root.toggle-screen(); }
-            host: root.host;
-            connected: root.connected;
-            channels: root.channels;
-            vchannels: root.vchannels;
-            in-voice: root.in-voice;
-            voice-ready: root.voice-ready;
-            voice-name: root.voice-name;
-            voice-note: root.voice-note;
-            muted: root.muted;
-            deaf: root.deaf;
-            can-voice: root.can-voice;
-            settings-open: root.settings-open;
-            select-channel(id) => { root.settings-open = false; root.select-channel(id); }
-            voice-join(id) => { root.voice-join(id); }
-            voice-leave => { root.voice-leave(); }
-            toggle-mute => { root.toggle-mute(); }
-            toggle-deaf => { root.toggle-deaf(); }
-            open-settings => {
-                root.settings-open = !root.settings-open;
-                if root.settings-open { root.open-settings(); }
+    // Ctrl + / Ctrl − / Ctrl 0: zoom, ovunque si trovi il cursore del testo.
+    keys := FocusScope {
+        init => { self.focus(); }
+        capture-key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.alt {
+                if e.text == "+" || e.text == "=" { root.zoom-step(1); return accept; }
+                if e.text == "-" { root.zoom-step(-1); return accept; }
+                if e.text == "0" { root.zoom-step(0); return accept; }
             }
-            peer-volume(id, d) => { root.peer-volume(id, d); }
-            watch(id, on) => { root.watch(id, on); }
+            reject
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            // barra del canale
-            Rectangle {
-                height: 56px;
-                HorizontalLayout {
-                    padding-left: 18px;
-                    padding-right: 12px;
-                    spacing: 10px;
-                    Image { source: @image-url("icons/hash.svg"); width: 20px; colorize: T.dim; }
-                    Text { text: root.chan-name; color: T.head; font-weight: 700; font-size: 16px; vertical-alignment: center; }
-                    Text {
-                        text: root.status;
-                        color: root.status-bad ? T.bad : T.dim;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        horizontal-alignment: right;
-                        overflow: elide;
-                        horizontal-stretch: 1;
+
+        if root.page == "login": LoginView {
+            server <=> root.server;
+            username <=> root.username;
+            password <=> root.password;
+            invite <=> root.invite;
+            register-mode <=> root.register-mode;
+            error: root.error;
+            busy: root.busy;
+            status: root.status;
+            submit => { root.login(root.server, root.username, root.password, root.invite, root.register-mode); }
+        }
+
+        HorizontalLayout {
+            visible: root.page != "login";
+            Sidebar {
+                me-name: root.me-name;
+                me-letter: root.me-letter;
+                me-speaking: root.me-speaking;
+                me-id: root.me-id;
+                cam-on: root.cam-on;
+                screen-on: root.screen-on;
+                toggle-cam => { root.toggle-cam(); }
+                toggle-screen => { root.toggle-screen(); }
+                host: root.host;
+                connected: root.connected;
+                channels: root.channels;
+                vchannels: root.vchannels;
+                in-voice: root.in-voice;
+                voice-ready: root.voice-ready;
+                voice-name: root.voice-name;
+                voice-note: root.voice-note;
+                muted: root.muted;
+                deaf: root.deaf;
+                can-voice: root.can-voice;
+                settings-open: root.settings-open;
+                select-channel(id) => { root.settings-open = false; root.select-channel(id); }
+                voice-join(id) => { root.voice-join(id); }
+                voice-leave => { root.voice-leave(); }
+                toggle-mute => { root.toggle-mute(); }
+                toggle-deaf => { root.toggle-deaf(); }
+                open-settings => {
+                    root.settings-open = !root.settings-open;
+                    if root.settings-open { root.open-settings(); }
+                }
+                member-menu(m, x, y) => { root.open-member-menu(m, x, y); }
+                watch(id, on) => { root.watch(id, on); }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                // barra del canale
+                Rectangle {
+                    height: 56px;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 12px;
+                        spacing: 10px;
+                        Image { source: @image-url("icons/hash.svg"); width: 20px; colorize: T.dim; }
+                        Text { text: root.chan-name; color: T.head; font-weight: 700; font-size: 16px; vertical-alignment: center; }
+                        Text {
+                            text: root.status;
+                            color: root.status-bad ? T.bad : T.dim;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        IconBtn {
+                            icon: @image-url("icons/users.svg");
+                            active: root.show-members;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.show-members = !root.show-members; }
+                        }
                     }
-                    IconBtn {
-                        icon: @image-url("icons/users.svg");
-                        active: root.show-members;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.show-members = !root.show-members; }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: #00000066; }
+                }
+                if root.has-main || root.tiles.length > 0: Stage {
+                    vertical-stretch: 3;
+                    tiles: root.tiles;
+                    main-tile: root.main-tile;
+                    has-main: root.has-main;
+                    tile-clicked(k) => { root.tile-clicked(k); }
+                    tile-menu(id, x, y) => { root.tile-menu(id, x, y); }
+                }
+                chat := ChatView {
+                    vertical-stretch: 2;
+                    min-height: 200px;
+                    messages: root.messages;
+                    can-send: root.can-send;
+                    chan-name: root.chan-name;
+                    send(t) => { root.send(t); }
+                    edit(id, t) => { root.edit(id, t); }
+                    delete(id) => { root.delete(id); }
+                }
+            }
+            if root.show-members: MembersView {
+                members: root.members;
+                online-count: root.online-count;
+            }
+        }
+        // Le impostazioni coprono l'area a destra della barra laterale.
+        if root.settings-open && root.page != "login": SettingsView {
+            x: 250px;
+            y: 0px;
+            width: root.width - 250px;
+            height: root.height;
+            me-letter: root.me-letter;
+            me-id: root.me-id;
+            profile-name <=> root.profile-name;
+            profile-bio <=> root.profile-bio;
+            profile-accent <=> root.profile-accent;
+            profile-note: root.profile-note;
+            save-profile => { root.save-profile(root.profile-name, root.profile-bio, root.profile-accent); }
+            pick-avatar => { root.pick-avatar(); }
+            clear-avatar => { root.clear-avatar(); }
+            account: root.account;
+            noise: root.noise;
+            input-device: root.input-device;
+            output-device: root.output-device;
+            can-invite: root.can-invite;
+            invite-code: root.invite-code;
+            memory: root.memory;
+            zoom-percent: root.zoom-percent;
+            sounds: root.sounds;
+            zoom-step(d) => { root.zoom-step(d); }
+            toggle-sounds => { root.toggle-sounds(); }
+            toggle-noise => { root.toggle-noise(); }
+            cycle-input(d) => { root.cycle-input(d); }
+            cycle-output(d) => { root.cycle-output(d); }
+            create-invite => { root.create-invite(); }
+            logout => { root.logout(); }
+            close => { root.settings-open = false; }
+        }
+
+        // Scelta di cosa condividere: schermi interi e finestre.
+        if root.picker-open: Rectangle {
+            background: #000000aa;
+            TouchArea { clicked => { root.picker-open = false; } }
+            Rectangle {
+                width: min(560px, root.width - 80px);
+                height: min(520px, root.height - 80px);
+                background: T.panel;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: T.line;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        Text { text: "Condividi lo schermo"; color: T.head; font-size: 18px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
+                        IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.picker-open = false; } }
+                    }
+                    Text { text: "Chi è in chiamata lo vede solo se preme \"guarda\"."; color: T.dim; font-size: 12px; }
+                    if root.share-audio-supported: HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Condividi anche l'audio del computer"; color: T.head; }
+                            Text { text: root.share-audio-note; color: T.dim; font-size: 12px; wrap: word-wrap; }
+                        }
+                        Toggle { on: root.share-audio; y: (parent.height - self.height) / 2; toggled => { root.toggle-share-audio(); } }
+                    }
+                    if root.share-sources.length == 0: Text { text: "cerco schermi e finestre..."; color: T.dim; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 4px;
+                            for src in root.share-sources: NavRow {
+                                icon: src.screen ? @image-url("icons/monitor.svg") : @image-url("icons/hash.svg");
+                                text: src.name;
+                                strong: src.screen;
+                                clicked => { root.picker-open = false; root.share-source(src.index); }
+                            }
+                        }
                     }
                 }
-                Rectangle { y: parent.height - 1px; height: 1px; background: #00000066; }
-            }
-            if root.has-main || root.tiles.length > 0: Stage {
-                vertical-stretch: 3;
-                tiles: root.tiles;
-                main-tile: root.main-tile;
-                has-main: root.has-main;
-                tile-clicked(k) => { root.tile-clicked(k); }
-            }
-            chat := ChatView {
-                vertical-stretch: 2;
-                min-height: 200px;
-                messages: root.messages;
-                can-send: root.can-send;
-                chan-name: root.chan-name;
-                send(t) => { root.send(t); }
-                edit(id, t) => { root.edit(id, t); }
-                delete(id) => { root.delete(id); }
             }
         }
-        if root.show-members: MembersView {
-            members: root.members;
-            online-count: root.online-count;
-        }
-    }
-    // Le impostazioni coprono l'area a destra della barra laterale.
-    if root.settings-open && root.page != "login": SettingsView {
-        x: 250px;
-        y: 0px;
-        width: root.width - 250px;
-        height: root.height;
-        me-letter: root.me-letter;
-        me-id: root.me-id;
-        profile-name <=> root.profile-name;
-        profile-bio <=> root.profile-bio;
-        profile-accent <=> root.profile-accent;
-        profile-note: root.profile-note;
-        save-profile => { root.save-profile(root.profile-name, root.profile-bio, root.profile-accent); }
-        pick-avatar => { root.pick-avatar(); }
-        clear-avatar => { root.clear-avatar(); }
-        account: root.account;
-        noise: root.noise;
-        input-device: root.input-device;
-        output-device: root.output-device;
-        can-invite: root.can-invite;
-        invite-code: root.invite-code;
-        memory: root.memory;
-        toggle-noise => { root.toggle-noise(); }
-        cycle-input(d) => { root.cycle-input(d); }
-        cycle-output(d) => { root.cycle-output(d); }
-        create-invite => { root.create-invite(); }
-        logout => { root.logout(); }
-        close => { root.settings-open = false; }
     }
 
-    // Scelta di cosa condividere: schermi interi e finestre.
-    if root.picker-open: Rectangle {
-        background: #000000aa;
-        TouchArea { clicked => { root.picker-open = false; } }
-        Rectangle {
-            width: min(560px, root.width - 80px);
-            height: min(520px, root.height - 80px);
-            background: T.panel;
+    member-menu := PopupWindow {
+        x: max(4px, min(root.menu-x, root.width - 280px));
+        y: max(4px, min(root.menu-y, root.height - menu-box.preferred-height - 8px));
+        width: 270px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        menu-box := Rectangle {
+            background: T.bg-deep;
             border-radius: 8px;
             border-width: 1px;
             border-color: T.line;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000088;
             TouchArea {}
             VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+                padding: 14px;
+                spacing: 8px;
                 HorizontalLayout {
-                    Text { text: "Condividi lo schermo"; color: T.head; font-size: 18px; font-weight: 700; horizontal-stretch: 1; vertical-alignment: center; }
-                    IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.picker-open = false; } }
+                    spacing: 10px;
+                    Avatar { letter: root.menu-member.letter; uid: root.menu-member.id; tint: root.menu-member.color; size: 28px; }
+                    Text { text: root.menu-member.name; color: T.head; font-weight: 700; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                 }
-                Text { text: "Chi è in chiamata lo vede solo se preme \"guarda\"."; color: T.dim; font-size: 12px; }
-                if root.share-sources.length == 0: Text { text: "cerco schermi e finestre..."; color: T.dim; }
-                ScrollView {
-                    vertical-stretch: 1;
-                    VerticalLayout {
-                        alignment: start;
-                        spacing: 4px;
-                        for src in root.share-sources: NavRow {
-                            icon: src.screen ? @image-url("icons/monitor.svg") : @image-url("icons/hash.svg");
-                            text: src.name;
-                            strong: src.screen;
-                            clicked => { root.picker-open = false; root.share-source(src.index); }
+                Rectangle { height: 1px; background: T.line; }
+                HorizontalLayout {
+                    Text { text: "Volume voce"; color: T.text; font-size: 12px; horizontal-stretch: 1; }
+                    Text { text: root.menu-volume == 0 ? "muto per te" : root.menu-volume + "%"; color: T.title; font-size: 12px; }
+                }
+                VolSlider {
+                    value <=> root.menu-volume;
+                    changed(v) => { root.peer-volume(root.menu-member.id, v, false); }
+                }
+                if root.menu-member.screen: HorizontalLayout {
+                    Text { text: "Volume della stream"; color: T.text; font-size: 12px; horizontal-stretch: 1; }
+                    Text { text: root.menu-stream-volume == 0 ? "muto per te" : root.menu-stream-volume + "%"; color: T.title; font-size: 12px; }
+                }
+                if root.menu-member.screen: VolSlider {
+                    value <=> root.menu-stream-volume;
+                    changed(v) => { root.peer-volume(root.menu-member.id, v, true); }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Link {
+                        text: root.menu-volume == 0 ? "riattiva" : "muto per te";
+                        clicked => {
+                            root.menu-volume = root.menu-volume == 0 ? 100 : 0;
+                            root.peer-volume(root.menu-member.id, root.menu-volume, false);
                         }
+                    }
+                    Link {
+                        text: "100%";
+                        clicked => {
+                            root.menu-volume = 100;
+                            root.menu-stream-volume = 100;
+                            root.peer-volume(root.menu-member.id, 100, false);
+                            if root.menu-member.screen { root.peer-volume(root.menu-member.id, 100, true); }
+                        }
+                    }
+                }
+                if root.menu-member.screen && root.menu-member.together: Btn {
+                    text: root.menu-member.watching ? "smetti di guardare" : "guarda la stream";
+                    primary: !root.menu-member.watching;
+                    clicked => {
+                        root.watch(root.menu-member.id, !root.menu-member.watching);
+                        member-menu.close();
                     }
                 }
             }

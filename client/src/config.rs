@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub const ZOOM_MIN: f32 = 0.5;
+pub const ZOOM_MAX: f32 = 2.0;
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Config {
@@ -16,11 +19,32 @@ pub struct Config {
     pub output_device: String,
     /// Volume per persona (id utente -> percentuale 0-200).
     pub volumes: HashMap<i64, i32>,
+    /// Volume dell'audio delle condivisioni schermo, per persona (0-200).
+    pub stream_volumes: HashMap<i64, i32>,
+    /// Zoom dell'interfaccia (1.0 = 100%).
+    pub zoom: Option<f32>,
+    /// Condividere anche l'audio del computer insieme allo schermo.
+    pub share_audio: Option<bool>,
+    /// Suoni di entrata e uscita dalla chiamata.
+    pub sounds: Option<bool>,
 }
 
 impl Config {
     pub fn noise(&self) -> bool {
         self.noise.unwrap_or(true)
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom.unwrap_or(1.0).clamp(ZOOM_MIN, ZOOM_MAX)
+    }
+
+    pub fn share_audio(&self) -> bool {
+        // Su Linux l'audio catturato include le voci della chiamata: meglio sceglierlo apposta.
+        self.share_audio.unwrap_or(crate::sysaudio::excludes_call())
+    }
+
+    pub fn sounds(&self) -> bool {
+        self.sounds.unwrap_or(true)
     }
 
     fn path() -> Option<PathBuf> {

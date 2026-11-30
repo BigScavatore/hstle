@@ -245,3 +245,41 @@ export component Field inherits Rectangle {
     }
     public function focus-input() { input.focus(); }
 }
+
+/// Cursore del volume (0–200%): trascina, clic o rotellina. La tacca segna il 100%.
+export component VolSlider inherits Rectangle {
+    in-out property <int> value: 100;
+    in property <int> maximum: 200;
+    callback changed(int);
+    property <float> frac: max(0, min(1, root.value / root.maximum));
+    height: 22px;
+    function set-from(x: length) {
+        root.value = round(max(0, min(1, x / root.width)) * root.maximum / 5) * 5;
+        root.changed(root.value);
+    }
+    Rectangle { y: (parent.height - 4px) / 2; height: 4px; border-radius: 2px; background: T.line; }
+    Rectangle { x: 0; y: (parent.height - 4px) / 2; width: parent.width * root.frac; height: 4px; border-radius: 2px; background: T.title; }
+    Rectangle { x: parent.width * 100 / root.maximum - 1px; y: (parent.height - 10px) / 2; width: 2px; height: 10px; background: T.dim; }
+    Rectangle {
+        x: parent.width * root.frac - 7px;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: touch.pressed || touch.has-hover ? T.head : T.text;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.set-from(self.mouse-x); }
+        }
+        moved => { if self.pressed { root.set-from(self.mouse-x); } }
+        scroll-event(e) => {
+            if e.delta-y > 0 { root.value = min(root.maximum, root.value + 5); }
+            else if e.delta-y < 0 { root.value = max(0, root.value - 5); }
+            else { return reject; }
+            root.changed(root.value);
+            accept
+        }
+    }
+}

@@ -70,9 +70,25 @@ struct PeerBuf {
 pub struct Mixer {
     peers: HashMap<i64, PeerBuf>,
     gains: HashMap<i64, f32>,
+    /// Suoni dell'interfaccia (entrata e uscita dalla chiamata), sommati all'uscita.
+    effects: VecDeque<f32>,
 }
 
 impl Mixer {
+    /// Aggiunge un suono; se ne sta già suonando un altro, si sovrappongono.
+    pub fn play_effect(&mut self, pcm: &[f32]) {
+        for (i, s) in pcm.iter().enumerate() {
+            match self.effects.get_mut(i) {
+                Some(x) => *x += s,
+                None => self.effects.push_back(*s),
+            }
+        }
+    }
+
+    fn effects_done(&self) -> bool {
+        self.effects.is_empty()
+    }
+
     pub fn push(&mut self, id: i64, pcm: &[f32]) {
         let p = self.peers.entry(id).or_insert_with(|| PeerBuf {
             buffering: true,
@@ -133,6 +149,12 @@ impl Mixer {
         }
         if deaf {
             out.fill(0.0);
+        }
+        for o in out.iter_mut() {
+            match self.effects.pop_front() {
+                Some(e) => *o += e,
+                None => break,
+            }
         }
         for o in out.iter_mut() {
             *o = o.clamp(-1.0, 1.0);
@@ -328,6 +350,23 @@ pub fn start(
     }
 }
 
+/// Suona `pcm` (48 kHz mono) aprendo l'uscita solo per il tempo necessario:
+/// serve quando non si è in chiamata (per esempio il suono di uscita).
+pub fn play_standalone(pcm: Vec<f32>, output_pref: String) {
+    let _ = std::thread::Builder::new().name("hstle-sound".into()).spawn(move || {
+        let shared = Shared::new(false);
+        shared.mixer().play_effect(&pcm);
+        let Ok(stream) = build_output(&shared, &output_pref) else { return };
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !shared.mixer().effects_done() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        // lascia uscire quello che è già nel buffer della scheda audio
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        drop(stream);
+    });
+}
+
 fn build_output(shared: &Arc<Shared>, pref: &str) -> Result<cpal::Stream, String> {
     let dev = find_output(pref).ok_or("nessuna uscita audio")?;
     let configs = dev
@@ -496,5 +535,15 @@ fn encoder_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn standalone_sound() {
+        super::play_standalone(crate::sounds::pcm(crate::sounds::Sound::Leave), String::new());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
     }
 }
