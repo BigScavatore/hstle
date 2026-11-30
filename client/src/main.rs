@@ -7,8 +7,11 @@ mod avatars;
 mod config;
 mod media;
 mod net;
+mod sounds;
+mod sysaudio;
 mod video;
 mod voice;
+mod zoom;
 
 use net::Cmd;
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,6 +30,7 @@ fn main() -> Result<(), slint::PlatformError> {
     video::init(&ui);
     ui.show()?;
     ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0));
+    zoom::init(&ui, config::Config::load().zoom());
     ui.on_tile_clicked(|key| video::clicked(&key));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     rt.spawn(net::run(ui.as_weak(), rx));
@@ -66,7 +70,21 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_toggle_mute, | | Cmd::ToggleMute);
     on!(on_toggle_deaf, | | Cmd::ToggleDeaf);
     on!(on_toggle_noise, | | Cmd::ToggleNoise);
-    on!(on_peer_volume, |id, d| Cmd::PeerVolume(id as i64, d));
+    on!(on_peer_volume, |id, v, stream| Cmd::PeerVolume(id as i64, v, stream));
+    on!(on_tile_menu, |id, x, y| Cmd::TileMenu(id as i64, x, y));
+    on!(on_menu_opened, |id| Cmd::MenuOpened(id as i64));
+    on!(on_toggle_sounds, | | Cmd::ToggleSounds);
+    on!(on_toggle_share_audio, | | Cmd::ToggleShareAudio);
+    {
+        // Lo zoom si applica qui, sul thread dell'interfaccia; al task di rete va solo da salvare.
+        let s = send.clone();
+        let w = ui.as_weak();
+        ui.on_zoom_step(move |d| {
+            if let Some(ui) = w.upgrade() {
+                s(Cmd::SaveZoom(zoom::step(&ui, d)));
+            }
+        });
+    }
     on!(on_cycle_input, |d| Cmd::CycleInput(d));
     on!(on_cycle_output, |d| Cmd::CycleOutput(d));
     on!(on_create_invite, | | Cmd::CreateInvite);

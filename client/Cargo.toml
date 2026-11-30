@@ -27,6 +27,13 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 xcap = "0.9.11"
 nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+# Relè TURN: serve quando due persone sono dietro NAT che non si lasciano attraversare.
+turn = "0.17"
+webrtc-util = { version = "0.17", default-features = false, features = ["conn"] }
+
+[target.'cfg(windows)'.dependencies]
+# Audio del computer nella condivisione schermo, escluso quello di Hstle (niente voci rimandate indietro).
+wasapi = "0.28"
 
 [build-dependencies]
 slint-build = "1.19"

@@ -10,18 +10,27 @@ persone dal browser, dall'app Electron e da questo client.
 - Accesso e registrazione con invito, sessione ricordata
 - Canali di testo: cronologia, messaggi in tempo reale, modifica ed eliminazione, "nuovi" sui canali non letti
 - Membri con stato online e colore del ruolo
-- Canali vocali: entrare e uscire, microfono e cuffie, volume per persona (0–200%), chi sta parlando
+- Canali vocali: entrare e uscire, microfono e cuffie, chi sta parlando, suoni quando qualcuno entra o esce
+  (si spengono dalle impostazioni)
+- **Tasto destro** su una persona della chiamata (o sul suo riquadro video): volume della voce e della
+  sua stream (0–200%, "muto per te"), guarda / smetti di guardare lo schermo condiviso
+- **Relè TURN**: se il server ha un TURN in `HSTLE_ICE`, il client lo usa come il browser. Serve quando
+  due persone sono dietro NAT che non si lasciano attraversare (tipico con la fibra o il 4G/5G)
+- **Zoom dell'interfaccia** dal 50% al 200%: Ctrl + / Ctrl − / Ctrl 0, oppure dalle impostazioni
 - Riduzione del rumore (RNNoise, la stessa del client web) attivabile dalle impostazioni
 - Scelta di microfono e uscita audio, creazione di inviti
 - **Video in arrivo**: webcam degli altri e condivisioni schermo (con il loro audio). Chi condivide
   ha il badge `live` accanto al nome: un clic e lo guardi. Clic su un riquadro per metterlo in grande.
 - **Video in uscita**: la tua webcam e la condivisione di uno schermo o di una finestra (pulsanti nel
   pannello della chiamata). Lo schermo arriva solo a chi preme "guarda", come nel client web.
+- **Audio del computer nella condivisione** (interruttore nella scelta dello schermo). Su Windows
+  (10 versione 2004 o più recente) si cattura tutto l'audio tranne quello di Hstle, quindi chi guarda
+  non risente le voci della chiamata. Su Linux si usa il monitor dell'uscita (`parec`, pacchetto
+  `pulseaudio-utils`) e le voci della chiamata finiscono dentro: per questo è spento di default.
 - **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
-**Non ancora** (le prossime fasi): audio del computer nella condivisione schermo, messaggi privati,
-allegati (si vede solo il nome del file), cancellazione dell'eco (usa le cuffie), server TURN
-(serve solo con NAT molto restrittivi).
+**Non ancora** (le prossime fasi): audio del computer su macOS, messaggi privati, allegati (si vede
+solo il nome del file), cancellazione dell'eco (usa le cuffie), TURN su TCP/TLS (`turns:`).
 
 Il video viaggia in H.264, che i browser (Chrome, Edge, Firefox) e l'app Electron gestiscono già.
 
@@ -59,11 +68,14 @@ Gli eseguibili per Windows, macOS e Linux si possono creare da GitHub:
 | `ui/theme.slint` | colori e font del sito, componenti di base (menu, titoli, pulsanti, campi) |
 | `ui/app.slint` | le schermate: accesso, chat, impostazioni |
 | `src/net.rs` | WebSocket con il server, stato della chat e della voce, aggiornamento dell'interfaccia |
-| `src/voice.rs` | WebRTC con [str0m](https://github.com/algesten/str0m): una connessione per persona, tutte su una porta UDP |
+| `src/voice.rs` | WebRTC con [str0m](https://github.com/algesten/str0m): una connessione per persona, tutte su una porta UDP, più il relè TURN |
+| `src/sysaudio.rs` | audio del computer per la condivisione schermo (WASAPI su Windows, `parec` su Linux) |
+| `src/sounds.rs` | suoni di entrata e uscita, generati al volo |
+| `src/zoom.rs` | zoom dell'interfaccia |
 | `src/video.rs` | decodifica H.264 (openh264) e riquadri video |
 | `src/media.rs` | webcam (nokhwa), cattura dello schermo (xcap), codifica H.264 |
 | `src/avatars.rs` | immagini del profilo: ritaglio, compressione, cache |
-| `src/audio.rs` | microfono e altoparlanti (cpal), mixer, RNNoise, Opus |
+| `src/audio.rs` | microfono e altoparlanti (cpal), mixer (voci, stream, suoni), RNNoise, Opus |
 | `src/api.rs` | accesso, registrazione, uscita, inviti (HTTP) |
 | `src/config.rs` | impostazioni salvate su disco |
 
@@ -72,3 +84,9 @@ del sistema: `%APPDATA%\hstle\Hstle\config` su Windows, `~/Library/Application S
 su macOS, `~/.config/hstle` su Linux.
 
 Il font è [Fira Mono](https://github.com/mozilla/Fira) (licenza SIL OFL, in `fonts/`).
+
+## Prove
+
+`cargo test` avvia, tra l'altro, due motori voce nello stesso processo e controlla che si sentano a
+vicenda (voce e audio dello schermo), sia collegati direttamente sia passando solo da un server TURN
+locale.
