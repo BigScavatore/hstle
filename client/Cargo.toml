@@ -5,7 +5,9 @@ edition = "2021"
 description = "Client nativo di Hstle (Slint): chat e voce senza browser"
 
 [dependencies]
-slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+# Solo il renderer software: per questa interfaccia basta, e non carica i driver OpenGL
+# (che da soli possono pesare più di 100 MB di RAM).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
