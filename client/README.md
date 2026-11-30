@@ -15,12 +15,15 @@ persone dal browser, dall'app Electron e da questo client.
 - Scelta di microfono e uscita audio, creazione di inviti
 - **Video in arrivo**: webcam degli altri e condivisioni schermo (con il loro audio). Chi condivide
   ha il badge `live` accanto al nome: un clic e lo guardi. Clic su un riquadro per metterlo in grande.
+- **Video in uscita**: la tua webcam e la condivisione di uno schermo o di una finestra (pulsanti nel
+  pannello della chiamata). Lo schermo arriva solo a chi preme "guarda", come nel client web.
+- **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
-**Non ancora** (le prossime fasi): mandare la propria webcam e il proprio schermo, messaggi privati,
+**Non ancora** (le prossime fasi): audio del computer nella condivisione schermo, messaggi privati,
 allegati (si vede solo il nome del file), cancellazione dell'eco (usa le cuffie), server TURN
 (serve solo con NAT molto restrittivi).
 
-Il video arriva in H.264, che i browser (Chrome, Edge, Firefox) e l'app Electron codificano già.
+Il video viaggia in H.264, che i browser (Chrome, Edge, Firefox) e l'app Electron gestiscono già.
 
 ## Quanta memoria usa
 
@@ -42,7 +45,8 @@ cargo run --release
 Su Linux servono anche le librerie di sviluppo di ALSA, xkbcommon, fontconfig e Wayland:
 
 ```bash
-sudo apt install libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev cmake
+sudo apt install libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev \
+  libpipewire-0.3-dev libclang-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libegl-dev libgbm-dev cmake
 ```
 
 Gli eseguibili per Windows, macOS e Linux si possono creare da GitHub:
@@ -57,6 +61,8 @@ Gli eseguibili per Windows, macOS e Linux si possono creare da GitHub:
 | `src/net.rs` | WebSocket con il server, stato della chat e della voce, aggiornamento dell'interfaccia |
 | `src/voice.rs` | WebRTC con [str0m](https://github.com/algesten/str0m): una connessione per persona, tutte su una porta UDP |
 | `src/video.rs` | decodifica H.264 (openh264) e riquadri video |
+| `src/media.rs` | webcam (nokhwa), cattura dello schermo (xcap), codifica H.264 |
+| `src/avatars.rs` | immagini del profilo: ritaglio, compressione, cache |
 | `src/audio.rs` | microfono e altoparlanti (cpal), mixer, RNNoise, Opus |
 | `src/api.rs` | accesso, registrazione, uscita, inviti (HTTP) |
 | `src/config.rs` | impostazioni salvate su disco |

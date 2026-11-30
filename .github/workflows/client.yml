@@ -44,7 +44,7 @@ jobs:
           workspaces: client
       - name: Librerie di sistema (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev libpipewire-0.3-dev libclang-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libegl-dev libgbm-dev libv4l-dev
       - run: cargo build --release --target ${{ matrix.target }}
       - name: Pacchetto
         run: |

@@ -3,7 +3,9 @@
 
 mod api;
 mod audio;
+mod avatars;
 mod config;
+mod media;
 mod net;
 mod video;
 mod voice;
@@ -69,5 +71,31 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_cycle_output, |d| Cmd::CycleOutput(d));
     on!(on_create_invite, | | Cmd::CreateInvite);
     on!(on_watch, |id, on| Cmd::Watch(id as i64, on));
+    on!(on_toggle_cam, | | Cmd::ToggleCam);
+    on!(on_toggle_screen, | | Cmd::ToggleScreen);
+    on!(on_share_source, |i| Cmd::ShareSource(i.max(0) as usize));
+    on!(on_open_settings, | | Cmd::OpenSettings);
+    on!(on_save_profile, |name, bio, accent| Cmd::SaveProfile {
+        name: name.into(),
+        bio: bio.into(),
+        accent: accent.into(),
+    });
+    on!(on_clear_avatar, | | Cmd::ClearAvatar);
+    {
+        // La finestra di scelta del file blocca l'interfaccia finché è aperta, come ogni finestra modale.
+        let s = send.clone();
+        ui.on_pick_avatar(move || {
+            let file = rfd::FileDialog::new()
+                .set_title("Immagine del profilo")
+                .add_filter("Immagini", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+                .pick_file();
+            if let Some(path) = file {
+                s(Cmd::SetAvatar(path));
+            }
+        });
+    }
+    let avatars = ui.global::<Avatars>();
+    avatars.on_image(|id, _| avatars::get(id as i64).unwrap_or_default());
+    avatars.on_has(|id, _| avatars::get(id as i64).is_some());
 
 }

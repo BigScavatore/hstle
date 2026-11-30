@@ -23,6 +23,10 @@ fastrand = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 memory-stats = "1"
 openh264 = "0.9.10"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+xcap = "0.9.11"
+nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 
 [build-dependencies]
 slint-build = "1.19"

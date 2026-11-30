@@ -4,6 +4,7 @@
 use crate::api;
 use crate::audio::{self, Shared};
 use crate::config::{self, Config};
+use crate::media;
 use crate::video;
 use crate::voice::{self, VCmd, VEvent};
 use crate::{AppWindow, ChanItem, MemberItem, MsgItem, VChanItem, VMemberItem};
@@ -50,6 +51,14 @@ pub enum Cmd {
     CreateInvite,
     /// Guardare (o smettere di guardare) lo schermo condiviso da una persona.
     Watch(i64, bool),
+    ToggleCam,
+    /// Apre la scelta dello schermo, o smette di condividere.
+    ToggleScreen,
+    ShareSource(usize),
+    OpenSettings,
+    SaveProfile { name: String, bio: String, accent: String },
+    SetAvatar(std::path::PathBuf),
+    ClearAvatar,
 }
 
 /// Eventi interni (risposte di task in parallelo).
@@ -61,6 +70,12 @@ enum Ev {
     Voice(VEvent),
     Invite(Result<String, String>),
     Devices(bool, i32, Vec<String>),
+    /// Immagine del profilo scaricata (None = da togliere).
+    Avatar(i64, i64, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
+    Sources(Vec<media::SourceInfo>),
+    CamStarted(u64, Result<media::Capture, String>),
+    ScreenStarted(u64, Result<media::Capture, String>),
+    ProfileNote(String),
 }
 
 // ---------- dati dal server ----------
@@ -113,6 +128,11 @@ struct Member {
     display_name: String,
     #[serde(default)]
     bio: String,
+    #[serde(default)]
+    accent: String,
+    /// Versione dell'immagine del profilo (0 = nessuna).
+    #[serde(default)]
+    avatar: i64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -164,6 +184,11 @@ struct Client {
     speaking: HashSet<i64>,
     /// Persone di cui guardiamo la condivisione dello schermo.
     watching: HashSet<i64>,
+    /// Versione dell'immagine del profilo già scaricata (o in download) per ogni utente.
+    avatar_ver: HashMap<i64, i64>,
+    cam: Option<media::Capture>,
+    screen: Option<media::Capture>,
+    sources: Vec<media::SourceInfo>,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -187,6 +212,10 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         voice_joined: false,
         speaking: HashSet::new(),
         watching: HashSet::new(),
+        avatar_ver: HashMap::new(),
+        cam: None,
+        screen: None,
+        sources: Vec::new(),
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
@@ -378,6 +407,7 @@ impl Client {
                         let author = self.display_name(m.user.id, &m.user.username);
                         MsgItem {
                             id: m.id as i32,
+                            uid: m.user.id as i32,
                             letter: letter(&author),
                             author: author.into(),
                             cont,
@@ -435,7 +465,13 @@ impl Client {
         let can_voice = self.can(P_VOICE);
         let can_invite = self.can(P_INVITES);
         let online = self.st.members.iter().filter(|m| self.st.online.contains(&m.id)).count() as i32;
+        let me = self.me_id();
+        let me_name = self.st.me.as_ref().map(|u| self.display_name(me, &u.username));
         self.with_ui(move |ui| {
+            if let Some(n) = me_name {
+                ui.set_me_letter(letter(&n));
+                ui.set_me_name(n.into());
+            }
             ui.set_online_count(online);
             ui.set_members(ModelRc::new(VecModel::from(items)));
             ui.set_can_voice(can_voice);
@@ -491,6 +527,15 @@ impl Client {
         let me_speaking = self.speaking.contains(&me);
         // Riquadri video: webcam di chi l'ha accesa, schermi che stiamo guardando.
         let mut streams = Vec::new();
+        if self.voice_joined {
+            if self.screen.is_some() {
+                streams.push((video::key(me, true), "tu".to_string(), true));
+            }
+            if self.cam.is_some() {
+                streams.push((video::key(me, false), "tu".to_string(), false));
+            }
+        }
+        let (cam_on, screen_on) = (self.cam.is_some(), self.screen.is_some());
         if let (true, Some(ch)) = (self.voice_joined, self.voice_channel) {
             for m in self.st.vmembers.iter().filter(|m| m.channel == ch && m.id != me) {
                 let name = self.display_name(m.id, &m.username);
@@ -520,6 +565,8 @@ impl Client {
             ui.set_voice_name(name.into());
             ui.set_voice_note(note.into());
             ui.set_me_speaking(me_speaking);
+            ui.set_cam_on(cam_on);
+            ui.set_screen_on(screen_on);
             video::set_streams(streams);
         });
     }
@@ -633,6 +680,7 @@ impl Client {
                 self.st.ice = ice_urls(&parse("ice"));
                 let server = self.cfg.server.clone();
                 let who = self.st.me.as_ref().map(|u| u.username.clone()).unwrap_or_default();
+                let me_id = self.me_id();
                 let account = format!("Connesso come {who} su {server}");
                 let host = server
                     .trim_start_matches("https://")
@@ -646,6 +694,7 @@ impl Client {
                     ui.set_host(host.into());
                     ui.set_connected(true);
                     ui.set_me_letter(letter(&who));
+                    ui.set_me_id(me_id as i32);
                     ui.set_me_name(who.into());
                     if ui.get_page() == "login" {
                         ui.set_page("chat".into());
@@ -676,6 +725,7 @@ impl Client {
             "directory" => {
                 self.st.roles = serde_json::from_value(parse("roles")).unwrap_or_default();
                 self.st.members = serde_json::from_value(parse("members")).unwrap_or_default();
+                self.fetch_avatars();
                 self.push_all();
             }
             "presence" => {
@@ -819,7 +869,8 @@ impl Client {
     fn send_meta(&self) {
         let muted = self.shared.muted.load(Ordering::Relaxed);
         let deaf = self.shared.deaf.load(Ordering::Relaxed);
-        self.send_ws(json!({ "t": "voice_meta", "muted": muted || deaf, "deaf": deaf, "cam": false, "screen": false }));
+        let (cam, screen) = (self.cam.is_some(), self.screen.is_some());
+        self.send_ws(json!({ "t": "voice_meta", "muted": muted || deaf, "deaf": deaf, "cam": cam, "screen": screen }));
     }
 
     fn stop_voice(&mut self, tell_server: bool) {
@@ -827,6 +878,8 @@ impl Client {
             self.send_ws(json!({ "t": "voice_leave" }));
         }
         self.voice_gen += 1;
+        self.cam = None;
+        self.screen = None;
         self.voice = None;
         self.voice_channel = None;
         self.voice_joined = false;
@@ -871,6 +924,102 @@ impl Client {
             let _ = ev.send(Ev::VoiceStarted(gen, r));
         });
         self.push_voice();
+    }
+
+    /// Scarica le immagini del profilo nuove o cambiate.
+    fn fetch_avatars(&mut self) {
+        for m in &self.st.members {
+            let have = self.avatar_ver.get(&m.id).copied().unwrap_or(0);
+            if m.avatar == have {
+                continue;
+            }
+            self.avatar_ver.insert(m.id, m.avatar);
+            let (id, ver) = (m.id, m.avatar);
+            let ev = self.ev.clone();
+            if ver == 0 {
+                let _ = ev.send(Ev::Avatar(id, 0, None));
+                continue;
+            }
+            let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
+            tokio::task::spawn_blocking(move || {
+                let buf = api::get_avatar(&server, &token, id, ver)
+                    .ok()
+                    .and_then(|b| crate::avatars::decode_thumb(&b));
+                let _ = ev.send(Ev::Avatar(id, ver, buf));
+            });
+        }
+    }
+
+    /// Mette nei campi del profilo i valori attuali (all'apertura delle impostazioni).
+    fn fill_profile(&self) {
+        let me = self.me_id();
+        let Some(m) = self.member(me) else { return };
+        let (name, bio, accent) = (m.display_name.clone(), m.bio.clone(), m.accent.clone());
+        self.with_ui(move |ui| {
+            ui.set_profile_name(name.into());
+            ui.set_profile_bio(bio.into());
+            ui.set_profile_accent(accent.into());
+            ui.set_profile_note("".into());
+        });
+    }
+
+    fn toggle_cam(&mut self) {
+        if self.cam.take().is_some() {
+            self.send_meta();
+            self.push_voice();
+            return;
+        }
+        let Some(session) = self.voice.as_ref().filter(|_| self.voice_joined) else {
+            self.status("entra in un canale vocale per accendere la webcam", true);
+            return;
+        };
+        let (tx, shared, me, ev, gen) =
+            (session.video_tx.clone(), self.shared.clone(), self.me_id(), self.ev.clone(), self.voice_gen);
+        self.status("accendo la webcam...", false);
+        tokio::task::spawn_blocking(move || {
+            let r = media::start_camera(me, shared, tx, video::sink());
+            let _ = ev.send(Ev::CamStarted(gen, r));
+        });
+    }
+
+    fn toggle_screen(&mut self) {
+        if self.screen.take().is_some() {
+            self.shared.screen_watchers.store(0, Ordering::Relaxed);
+            self.send_meta();
+            self.push_voice();
+            return;
+        }
+        if !self.voice_joined {
+            self.status("entra in un canale vocale per condividere lo schermo", true);
+            return;
+        }
+        self.sources.clear();
+        self.with_ui(|ui| {
+            ui.set_share_sources(ModelRc::default());
+            ui.set_picker_open(true);
+        });
+        let ev = self.ev.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = ev.send(Ev::Sources(media::list_sources()));
+        });
+    }
+
+    fn share_source(&mut self, i: usize) {
+        let Some(src) = self.sources.get(i) else { return };
+        let Some(session) = self.voice.as_ref().filter(|_| self.voice_joined) else { return };
+        let (tx, shared, me, ev, gen, target) = (
+            session.video_tx.clone(),
+            self.shared.clone(),
+            self.me_id(),
+            self.ev.clone(),
+            self.voice_gen,
+            src.target.clone(),
+        );
+        self.status("avvio la condivisione...", false);
+        tokio::task::spawn_blocking(move || {
+            let r = media::start_screen(me, target, shared, tx, video::sink());
+            let _ = ev.send(Ev::ScreenStarted(gen, r));
+        });
     }
 
     /// Il browser manda lo schermo solo a chi lo sta guardando: glielo diciamo noi.
@@ -992,6 +1141,45 @@ impl Client {
                 });
             }
             Cmd::Watch(id, on) => self.set_watch(id, on),
+            Cmd::ToggleCam => self.toggle_cam(),
+            Cmd::ToggleScreen => self.toggle_screen(),
+            Cmd::ShareSource(i) => self.share_source(i),
+            Cmd::OpenSettings => self.fill_profile(),
+            Cmd::SaveProfile { name, bio, accent } => {
+                let ok = self.send_ws(json!({
+                    "t": "profile_update",
+                    "display_name": name.trim(),
+                    "bio": bio.trim(),
+                    "accent": accent,
+                }));
+                let note = if ok { "salvato" } else { "non connesso: riprova" };
+                self.with_ui(move |ui| ui.set_profile_note(note.into()));
+            }
+            Cmd::SetAvatar(path) => {
+                let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
+                let ev = self.ev.clone();
+                self.with_ui(|ui| ui.set_profile_note("carico l'immagine...".into()));
+                tokio::task::spawn_blocking(move || {
+                    let r = crate::avatars::prepare_upload(&path)
+                        .and_then(|jpeg| api::set_avatar(&server, &token, jpeg));
+                    let note = match r {
+                        Ok(()) => "immagine aggiornata".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = ev.send(Ev::ProfileNote(note));
+                });
+            }
+            Cmd::ClearAvatar => {
+                let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
+                let ev = self.ev.clone();
+                tokio::task::spawn_blocking(move || {
+                    let note = match api::clear_avatar(&server, &token) {
+                        Ok(()) => "immagine tolta".to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = ev.send(Ev::ProfileNote(note));
+                });
+            }
             Cmd::CreateInvite => {
                 let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
                 let ev = self.ev.clone();
@@ -1063,6 +1251,52 @@ impl Client {
                 Ok(code) => self.with_ui(move |ui| ui.set_invite_code(code.into())),
                 Err(e) => self.status(e, true),
             },
+            Ev::Avatar(id, ver, buf) => {
+                if self.avatar_ver.get(&id).copied().unwrap_or(0) != ver {
+                    return; // nel frattempo è cambiata di nuovo
+                }
+                self.with_ui(move |ui| {
+                    match buf {
+                        Some(b) => crate::avatars::put(id, b),
+                        None => crate::avatars::remove(id),
+                    }
+                    let g = ui.global::<crate::Avatars>();
+                    g.set_version(g.get_version() + 1);
+                });
+            }
+            Ev::Sources(list) => {
+                let items: Vec<crate::ShareSource> = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| crate::ShareSource {
+                        index: i as i32,
+                        name: s.name.clone().into(),
+                        screen: matches!(s.target, media::Target::Monitor(_)),
+                    })
+                    .collect();
+                self.sources = list;
+                self.with_ui(move |ui| ui.set_share_sources(ModelRc::new(VecModel::from(items))));
+            }
+            Ev::CamStarted(gen, r) | Ev::ScreenStarted(gen, r) if gen != self.voice_gen => drop(r),
+            Ev::CamStarted(_, r) => match r {
+                Ok(c) => {
+                    self.cam = Some(c);
+                    self.status("webcam accesa", false);
+                    self.send_meta();
+                    self.push_voice();
+                }
+                Err(e) => self.status(e, true),
+            },
+            Ev::ScreenStarted(_, r) => match r {
+                Ok(c) => {
+                    self.screen = Some(c);
+                    self.status("stai condividendo lo schermo", false);
+                    self.send_meta();
+                    self.push_voice();
+                }
+                Err(e) => self.status(e, true),
+            },
+            Ev::ProfileNote(note) => self.with_ui(move |ui| ui.set_profile_note(note.into())),
             Ev::Devices(input, d, list) => {
                 let current = if input { &self.cfg.input_device } else { &self.cfg.output_device };
                 // posizione 0 = predefinito di sistema

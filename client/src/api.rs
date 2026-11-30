@@ -85,3 +85,56 @@ pub fn create_invite(server: &str, token: &str) -> Result<String, String> {
         .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_string))
         .ok_or_else(|| "risposta del server non valida".to_string())
 }
+
+fn read_bytes(mut res: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, String> {
+    let status = res.status().as_u16();
+    if status != 200 {
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        return Err(error_of(status, &text));
+    }
+    res.body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| e.to_string())
+}
+
+/// Immagine del profilo di un utente (`ver` cambia l'indirizzo quando cambia l'immagine).
+pub fn get_avatar(server: &str, token: &str, id: i64, ver: i64) -> Result<Vec<u8>, String> {
+    let res = agent()
+        .get(&format!("{server}/api/avatar/{id}?v={ver}"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    read_bytes(res)
+}
+
+/// Carica una nuova immagine del profilo (JPEG già ritagliato e piccolo).
+pub fn set_avatar(server: &str, token: &str, jpeg: Vec<u8>) -> Result<(), String> {
+    let mut res = agent()
+        .post(&format!("{server}/api/avatar"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "image/jpeg")
+        .send(&jpeg[..])
+        .map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    if status >= 300 {
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        return Err(error_of(status, &text));
+    }
+    Ok(())
+}
+
+pub fn clear_avatar(server: &str, token: &str) -> Result<(), String> {
+    let mut res = agent()
+        .post(&format!("{server}/api/avatar/clear"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send_empty()
+        .map_err(|e| e.to_string())?;
+    let status = res.status().as_u16();
+    if status >= 300 {
+        let text = res.body_mut().read_to_string().unwrap_or_default();
+        return Err(error_of(status, &text));
+    }
+    Ok(())
+}
