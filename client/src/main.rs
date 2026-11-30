@@ -63,4 +63,6 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_cycle_input, |d| Cmd::CycleInput(d));
     on!(on_cycle_output, |d| Cmd::CycleOutput(d));
     on!(on_create_invite, | | Cmd::CreateInvite);
+    on!(on_watch, |id, on| Cmd::Watch(id as i64, on));
+    on!(on_tile_clicked, |key| Cmd::TileClicked(key.into()));
 }

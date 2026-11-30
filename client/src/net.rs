@@ -47,6 +47,10 @@ pub enum Cmd {
     CycleInput(i32),
     CycleOutput(i32),
     CreateInvite,
+    /// Guardare (o smettere di guardare) lo schermo condiviso da una persona.
+    Watch(i64, bool),
+    /// Clic su un riquadro video: lo mette in grande (o lo rimette nella fila).
+    TileClicked(String),
 }
 
 /// Eventi interni (risposte di task in parallelo).
@@ -159,6 +163,8 @@ struct Client {
     voice_channel: Option<i64>,
     voice_joined: bool,
     speaking: HashSet<i64>,
+    /// Persone di cui guardiamo la condivisione dello schermo.
+    watching: HashSet<i64>,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -181,6 +187,7 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         voice_channel: None,
         voice_joined: false,
         speaking: HashSet::new(),
+        watching: HashSet::new(),
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
@@ -216,6 +223,11 @@ fn hex_color(s: &str) -> Option<Color> {
     }
     let v = u32::from_str_radix(h, 16).ok()?;
     Some(Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// Prima lettera del nome, maiuscola (per l'avatar).
+fn letter(name: &str) -> SharedString {
+    name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into()
 }
 
 const DEFAULT_NAME: Color = Color::from_rgb_u8(0xd9, 0xa1, 0x8f);
@@ -259,6 +271,7 @@ impl Client {
         let inp = dev_label(&self.cfg.input_device);
         let out = dev_label(&self.cfg.output_device);
         self.with_ui(move |ui| {
+            ui.set_host(server.trim_start_matches("https://").trim_start_matches("http://").into());
             ui.set_server(server.into());
             ui.set_username(user.into());
             ui.set_noise(noise);
@@ -335,12 +348,12 @@ impl Client {
             .channels
             .iter()
             .find(|c| Some(c.id) == self.st.current)
-            .map(|c| format!("#{}", c.name))
-            .unwrap_or_else(|| "#".into());
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
         let can_send = self.can(P_SEND);
         self.with_ui(move |ui| {
             ui.set_channels(ModelRc::new(VecModel::from(items)));
-            ui.set_chan_title(title.into());
+            ui.set_chan_name(title.into());
             ui.set_can_send(can_send);
         });
     }
@@ -349,6 +362,7 @@ impl Client {
         let me = self.me_id();
         let can_manage = self.can(P_MANAGE_MESSAGES);
         let mut last_day = String::new();
+        let mut prev: Option<(i64, i64)> = None; // (autore, ora) del messaggio precedente
         let items: Vec<MsgItem> = self
             .st
             .current
@@ -359,9 +373,15 @@ impl Client {
                         let day = fmt_day(m.ts);
                         let show_day = if day != last_day { day.clone() } else { String::new() };
                         last_day = day;
+                        let cont = show_day.is_empty()
+                            && prev.is_some_and(|(u, t)| u == m.user.id && m.ts - t < 300);
+                        prev = Some((m.user.id, m.ts));
+                        let author = self.display_name(m.user.id, &m.user.username);
                         MsgItem {
                             id: m.id as i32,
-                            author: self.display_name(m.user.id, &m.user.username).into(),
+                            letter: letter(&author),
+                            author: author.into(),
+                            cont,
                             color: self.name_color(m.user.id),
                             time: Local
                                 .timestamp_opt(m.ts, 0)
@@ -406,6 +426,7 @@ impl Client {
             .into_iter()
             .map(|m| MemberItem {
                 id: m.id as i32,
+                letter: letter(&self.display_name(m.id, &m.username)),
                 name: self.display_name(m.id, &m.username).into(),
                 color: self.name_color(m.id),
                 online: self.st.online.contains(&m.id),
@@ -414,7 +435,9 @@ impl Client {
             .collect();
         let can_voice = self.can(P_VOICE);
         let can_invite = self.can(P_INVITES);
+        let online = self.st.members.iter().filter(|m| self.st.online.contains(&m.id)).count() as i32;
         self.with_ui(move |ui| {
+            ui.set_online_count(online);
             ui.set_members(ModelRc::new(VecModel::from(items)));
             ui.set_can_voice(can_voice);
             ui.set_can_invite(can_invite);
@@ -435,12 +458,16 @@ impl Client {
                     .filter(|m| m.channel == vc.id)
                     .map(|m| VMemberItem {
                         id: m.id as i32,
+                        letter: letter(&self.display_name(m.id, &m.username)),
+                        color: self.name_color(m.id),
                         name: self.display_name(m.id, &m.username).into(),
                         me: m.id == me,
                         muted: m.muted,
                         deaf: m.deaf,
                         speaking: self.speaking.contains(&m.id),
-                        video: m.cam || m.screen,
+                        cam: m.cam,
+                        screen: m.screen,
+                        watching: self.watching.contains(&m.id),
                         volume: self.cfg.volumes.get(&m.id).copied().unwrap_or(100),
                     })
                     .collect();
@@ -456,14 +483,13 @@ impl Client {
             .and_then(|id| self.st.vchannels.iter().find(|c| c.id == id))
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        let mut status = if self.voice_joined {
-            format!("in voce: ~ {name}")
+        let note = if self.voice.as_ref().is_some_and(|v| !v.has_mic) {
+            "senza microfono: solo ascolto".to_string()
         } else {
-            format!("entro in ~ {name}...")
+            String::new()
         };
-        if self.voice.as_ref().is_some_and(|v| !v.has_mic) {
-            status.push_str(" (senza microfono: solo ascolto)");
-        }
+        let ready = self.voice_joined;
+        let me_speaking = self.speaking.contains(&me);
         self.with_ui(move |ui| {
             let items: Vec<VChanItem> = chans
                 .into_iter()
@@ -478,7 +504,10 @@ impl Client {
             ui.set_in_voice(in_voice);
             ui.set_muted(muted);
             ui.set_deaf(deaf);
-            ui.set_voice_status(status.into());
+            ui.set_voice_ready(ready);
+            ui.set_voice_name(name.into());
+            ui.set_voice_note(note.into());
+            ui.set_me_speaking(me_speaking);
         });
     }
 
@@ -568,7 +597,7 @@ impl Client {
             ui.set_error(error.into());
             ui.set_password("".into());
             ui.set_page("login".into());
-            ui.set_subtitle("chat e voce, senza browser".into());
+            ui.set_connected(false);
         });
         self.status("", false);
     }
@@ -601,7 +630,10 @@ impl Client {
                     ui.set_error("".into());
                     ui.set_password("".into());
                     ui.set_account(account.into());
-                    ui.set_subtitle(format!("{who} @ {host}").into());
+                    ui.set_host(host.into());
+                    ui.set_connected(true);
+                    ui.set_me_letter(letter(&who));
+                    ui.set_me_name(who.into());
                     if ui.get_page() == "login" {
                         ui.set_page("chat".into());
                     }
@@ -823,6 +855,17 @@ impl Client {
         self.push_voice();
     }
 
+    fn set_watch(&mut self, id: i64, on: bool) {
+        if on {
+            self.watching.insert(id);
+        } else {
+            self.watching.remove(&id);
+        }
+        self.push_voice();
+    }
+
+    fn tile_clicked(&mut self, _key: String) {}
+
     // ---------- azioni ----------
 
     fn on_cmd(&mut self, cmd: Cmd) {
@@ -926,6 +969,8 @@ impl Client {
                     let _ = ev.send(Ev::Devices(input, d, list));
                 });
             }
+            Cmd::Watch(id, on) => self.set_watch(id, on),
+            Cmd::TileClicked(key) => self.tile_clicked(key),
             Cmd::CreateInvite => {
                 let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
                 let ev = self.ev.clone();
@@ -943,6 +988,7 @@ impl Client {
                 let was_ready = self.ready;
                 self.ready = false;
                 self.ws_out = None;
+                self.with_ui(|ui| ui.set_connected(false));
                 // Il server ci toglie dalla chiamata quando cade la connessione.
                 if self.voice_channel.is_some() {
                     self.stop_voice(false);
