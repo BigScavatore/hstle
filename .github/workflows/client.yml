@@ -1,0 +1,66 @@
+name: Client nativo
+
+# Compila il client nativo (client/) per Windows, macOS e Linux.
+# Si avvia da solo quando crei un tag che inizia con "client-v" (es. client-v0.1.0) e allega i file
+# alla Release; oppure a mano da Actions -> Client nativo -> Run workflow (i file restano negli "artifacts").
+on:
+  push:
+    tags: ['client-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: win-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: mac-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            name: mac-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+      - name: Librerie di sistema (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-dev
+      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Pacchetto
+        run: |
+          mkdir -p ../dist
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/${{ matrix.target }}/release/hstle-client.exe ../dist/Hstle.exe
+            cd ../dist && 7z a Hstle-client-${{ matrix.name }}.zip Hstle.exe && rm Hstle.exe
+          else
+            cp target/${{ matrix.target }}/release/hstle-client ../dist/hstle
+            cd ../dist && tar czf Hstle-client-${{ matrix.name }}.tar.gz hstle && rm hstle
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hstle-client-${{ matrix.name }}
+          path: dist/*
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        with:
+          files: dist/*

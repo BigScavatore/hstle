@@ -1,0 +1,1106 @@
+//! Connessione al server (WebSocket), stato della chat e della voce, aggiornamento dell'interfaccia.
+//! Tutto gira in un solo task: niente lock sullo stato.
+
+use crate::api;
+use crate::audio::{self, Shared};
+use crate::config::{self, Config};
+use crate::voice::{self, VCmd, VEvent};
+use crate::{AppWindow, ChanItem, MemberItem, MsgItem, VChanItem, VMemberItem};
+use chrono::{Datelike, Local, TimeZone};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio_tungstenite::tungstenite::Message;
+
+const P_SEND: i64 = 1 << 0;
+const P_VOICE: i64 = 1 << 1;
+const P_MANAGE_MESSAGES: i64 = 1 << 2;
+const P_INVITES: i64 = 1 << 5;
+const P_ADMIN: i64 = 1 << 6;
+
+/// Azioni dall'interfaccia.
+pub enum Cmd {
+    Login {
+        server: String,
+        username: String,
+        password: String,
+        invite: String,
+        register: bool,
+    },
+    Logout,
+    SelectChannel(i64),
+    Send(String),
+    Edit(i64, String),
+    Delete(i64),
+    VoiceJoin(i64),
+    VoiceLeave,
+    ToggleMute,
+    ToggleDeaf,
+    ToggleNoise,
+    PeerVolume(i64, i32),
+    CycleInput(i32),
+    CycleOutput(i32),
+    CreateInvite,
+}
+
+/// Eventi interni (risposte di task in parallelo).
+enum Ev {
+    WsText(u64, String),
+    WsClosed(u64),
+    Auth(Result<api::AuthResponse, String>, String, String),
+    VoiceStarted(u64, Result<voice::Session, String>),
+    Voice(VEvent),
+    Invite(Result<String, String>),
+    Devices(bool, i32, Vec<String>),
+}
+
+// ---------- dati dal server ----------
+
+#[derive(Deserialize, Clone)]
+struct Chan {
+    id: i64,
+    name: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct UserRef {
+    id: i64,
+    username: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct FileRef {
+    name: String,
+    size: i64,
+}
+
+#[derive(Deserialize, Clone)]
+struct Msg {
+    id: i64,
+    channel: i64,
+    user: UserRef,
+    text: String,
+    ts: i64,
+    edited: Option<i64>,
+    file: Option<FileRef>,
+}
+
+#[derive(Deserialize, Clone)]
+struct Role {
+    id: i64,
+    color: String,
+    position: i64,
+}
+
+#[derive(Deserialize, Clone)]
+struct Member {
+    id: i64,
+    username: String,
+    #[serde(default)]
+    roles: Vec<i64>,
+    #[serde(default)]
+    perms: i64,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    bio: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct VMember {
+    id: i64,
+    username: String,
+    channel: i64,
+    muted: bool,
+    #[serde(default)]
+    deaf: bool,
+    cam: bool,
+    screen: bool,
+}
+
+#[derive(Default)]
+struct State {
+    me: Option<api::User>,
+    channels: Vec<Chan>,
+    current: Option<i64>,
+    messages: HashMap<i64, Vec<Msg>>,
+    unread: HashSet<i64>,
+    roles: Vec<Role>,
+    members: Vec<Member>,
+    online: HashSet<i64>,
+    vchannels: Vec<Chan>,
+    vmembers: Vec<VMember>,
+    vstate_v: u64,
+    /// Chi era nel nostro canale vocale all'ultimo aggiornamento (per capire chi è uscito).
+    prev_voice: HashSet<i64>,
+    ice: Vec<String>,
+}
+
+struct Client {
+    ui: Weak<AppWindow>,
+    cfg: Config,
+    ev: UnboundedSender<Ev>,
+    gen: u64,
+    ws_out: Option<UnboundedSender<String>>,
+    ready: bool,
+    retry: u32,
+    reconnect_at: Option<tokio::time::Instant>,
+    st: State,
+    shared: Arc<Shared>,
+    voice: Option<voice::Session>,
+    voice_gen: u64,
+    /// Canale vocale in cui stiamo entrando o siamo.
+    voice_channel: Option<i64>,
+    voice_joined: bool,
+    speaking: HashSet<i64>,
+}
+
+pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
+    let cfg = Config::load();
+    let (ev_tx, mut ev_rx) = unbounded_channel();
+    let shared = Shared::new(cfg.noise());
+    let mut c = Client {
+        ui,
+        cfg,
+        ev: ev_tx,
+        gen: 0,
+        ws_out: None,
+        ready: false,
+        retry: 0,
+        reconnect_at: None,
+        st: State::default(),
+        shared,
+        voice: None,
+        voice_gen: 0,
+        voice_channel: None,
+        voice_joined: false,
+        speaking: HashSet::new(),
+    };
+    c.init_ui();
+    if !c.cfg.token.is_empty() {
+        c.connect();
+    }
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    let mut n: u32 = 0;
+    loop {
+        let reconnect = c.reconnect_at;
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                Some(cmd) => c.on_cmd(cmd),
+                None => break,
+            },
+            Some(ev) = ev_rx.recv() => c.on_ev(ev),
+            _ = tick.tick() => {
+                n = n.wrapping_add(1);
+                c.update_speaking();
+                if n % 13 == 0 { c.update_memory(); }
+            }
+            _ = async { tokio::time::sleep_until(reconnect.unwrap()).await }, if reconnect.is_some() => {
+                c.reconnect_at = None;
+                c.connect();
+            }
+        }
+    }
+}
+
+fn hex_color(s: &str) -> Option<Color> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+const DEFAULT_NAME: Color = Color::from_rgb_u8(0xd9, 0xa1, 0x8f);
+
+fn fmt_size(n: i64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1 << 20) as f64)
+    } else {
+        format!("{} KB", (n + 1023) / 1024)
+    }
+}
+
+fn fmt_day(ts: i64) -> String {
+    const DAYS: [&str; 7] = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"];
+    const MONTHS: [&str; 12] = [
+        "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto",
+        "settembre", "ottobre", "novembre", "dicembre",
+    ];
+    match Local.timestamp_opt(ts, 0).single() {
+        Some(d) => format!(
+            "{} {} {}",
+            DAYS[d.weekday().num_days_from_monday() as usize],
+            d.day(),
+            MONTHS[d.month0() as usize]
+        ),
+        None => String::new(),
+    }
+}
+
+impl Client {
+    // ---------- interfaccia ----------
+
+    fn with_ui(&self, f: impl FnOnce(&AppWindow) + Send + 'static) {
+        let _ = self.ui.upgrade_in_event_loop(move |ui| f(&ui));
+    }
+
+    fn init_ui(&self) {
+        let server = self.cfg.server.clone();
+        let user = self.cfg.username.clone();
+        let noise = self.cfg.noise();
+        let inp = dev_label(&self.cfg.input_device);
+        let out = dev_label(&self.cfg.output_device);
+        self.with_ui(move |ui| {
+            ui.set_server(server.into());
+            ui.set_username(user.into());
+            ui.set_noise(noise);
+            ui.set_input_device(inp.into());
+            ui.set_output_device(out.into());
+        });
+    }
+
+    fn status(&self, text: impl Into<String>, bad: bool) {
+        let text: SharedString = text.into().into();
+        self.with_ui(move |ui| {
+            ui.set_status(text);
+            ui.set_status_bad(bad);
+        });
+    }
+
+    fn me_id(&self) -> i64 {
+        self.st.me.as_ref().map(|u| u.id).unwrap_or(-1)
+    }
+
+    fn can(&self, bit: i64) -> bool {
+        let Some(me) = &self.st.me else { return false };
+        if me.is_admin {
+            return true;
+        }
+        let perms = self
+            .st
+            .members
+            .iter()
+            .find(|m| m.id == me.id)
+            .map(|m| m.perms)
+            .unwrap_or(0);
+        perms & (bit | P_ADMIN) != 0
+    }
+
+    fn member(&self, id: i64) -> Option<&Member> {
+        self.st.members.iter().find(|m| m.id == id)
+    }
+
+    fn display_name(&self, id: i64, fallback: &str) -> String {
+        match self.member(id) {
+            Some(m) if !m.display_name.is_empty() => m.display_name.clone(),
+            Some(m) => m.username.clone(),
+            None => fallback.to_string(),
+        }
+    }
+
+    /// Colore del ruolo più alto che ne ha uno.
+    fn name_color(&self, id: i64) -> Color {
+        let Some(m) = self.member(id) else { return DEFAULT_NAME };
+        self.st
+            .roles
+            .iter()
+            .filter(|r| m.roles.contains(&r.id) && !r.color.is_empty())
+            .max_by_key(|r| r.position)
+            .and_then(|r| hex_color(&r.color))
+            .unwrap_or(DEFAULT_NAME)
+    }
+
+    fn push_channels(&self) {
+        let items: Vec<ChanItem> = self
+            .st
+            .channels
+            .iter()
+            .map(|c| ChanItem {
+                id: c.id as i32,
+                name: c.name.clone().into(),
+                active: Some(c.id) == self.st.current,
+                unread: self.st.unread.contains(&c.id),
+            })
+            .collect();
+        let title = self
+            .st
+            .channels
+            .iter()
+            .find(|c| Some(c.id) == self.st.current)
+            .map(|c| format!("#{}", c.name))
+            .unwrap_or_else(|| "#".into());
+        let can_send = self.can(P_SEND);
+        self.with_ui(move |ui| {
+            ui.set_channels(ModelRc::new(VecModel::from(items)));
+            ui.set_chan_title(title.into());
+            ui.set_can_send(can_send);
+        });
+    }
+
+    fn push_messages(&self, scroll: bool) {
+        let me = self.me_id();
+        let can_manage = self.can(P_MANAGE_MESSAGES);
+        let mut last_day = String::new();
+        let items: Vec<MsgItem> = self
+            .st
+            .current
+            .and_then(|c| self.st.messages.get(&c))
+            .map(|list| {
+                list.iter()
+                    .map(|m| {
+                        let day = fmt_day(m.ts);
+                        let show_day = if day != last_day { day.clone() } else { String::new() };
+                        last_day = day;
+                        MsgItem {
+                            id: m.id as i32,
+                            author: self.display_name(m.user.id, &m.user.username).into(),
+                            color: self.name_color(m.user.id),
+                            time: Local
+                                .timestamp_opt(m.ts, 0)
+                                .single()
+                                .map(|d| d.format("%H:%M").to_string())
+                                .unwrap_or_default()
+                                .into(),
+                            text: m.text.clone().into(),
+                            file: m
+                                .file
+                                .as_ref()
+                                .map(|f| format!("{} ({})", f.name, fmt_size(f.size)))
+                                .unwrap_or_default()
+                                .into(),
+                            mine: m.user.id == me,
+                            can_delete: can_manage,
+                            edited: m.edited.is_some(),
+                            day: show_day.into(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.with_ui(move |ui| {
+            ui.set_messages(ModelRc::new(VecModel::from(items)));
+            if scroll {
+                let w = ui.as_weak();
+                // Il layout dell'elenco si aggiorna al prossimo giro: si scorre subito dopo.
+                slint::Timer::single_shot(Duration::from_millis(30), move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.invoke_scroll_bottom();
+                    }
+                });
+            }
+        });
+    }
+
+    fn push_members(&self) {
+        let mut list: Vec<&Member> = self.st.members.iter().collect();
+        list.sort_by_key(|m| (!self.st.online.contains(&m.id), m.username.to_lowercase()));
+        let items: Vec<MemberItem> = list
+            .into_iter()
+            .map(|m| MemberItem {
+                id: m.id as i32,
+                name: self.display_name(m.id, &m.username).into(),
+                color: self.name_color(m.id),
+                online: self.st.online.contains(&m.id),
+                bio: m.bio.clone().into(),
+            })
+            .collect();
+        let can_voice = self.can(P_VOICE);
+        let can_invite = self.can(P_INVITES);
+        self.with_ui(move |ui| {
+            ui.set_members(ModelRc::new(VecModel::from(items)));
+            ui.set_can_voice(can_voice);
+            ui.set_can_invite(can_invite);
+        });
+    }
+
+    fn push_voice(&self) {
+        let me = self.me_id();
+        let chans: Vec<(i32, String, bool, Vec<VMemberItem>)> = self
+            .st
+            .vchannels
+            .iter()
+            .map(|vc| {
+                let members = self
+                    .st
+                    .vmembers
+                    .iter()
+                    .filter(|m| m.channel == vc.id)
+                    .map(|m| VMemberItem {
+                        id: m.id as i32,
+                        name: self.display_name(m.id, &m.username).into(),
+                        me: m.id == me,
+                        muted: m.muted,
+                        deaf: m.deaf,
+                        speaking: self.speaking.contains(&m.id),
+                        video: m.cam || m.screen,
+                        volume: self.cfg.volumes.get(&m.id).copied().unwrap_or(100),
+                    })
+                    .collect();
+                let joined = self.voice_joined && self.voice_channel == Some(vc.id);
+                (vc.id as i32, vc.name.clone(), joined, members)
+            })
+            .collect();
+        let in_voice = self.voice_channel.is_some();
+        let muted = self.shared.muted.load(Ordering::Relaxed);
+        let deaf = self.shared.deaf.load(Ordering::Relaxed);
+        let name = self
+            .voice_channel
+            .and_then(|id| self.st.vchannels.iter().find(|c| c.id == id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let mut status = if self.voice_joined {
+            format!("in voce: ~ {name}")
+        } else {
+            format!("entro in ~ {name}...")
+        };
+        if self.voice.as_ref().is_some_and(|v| !v.has_mic) {
+            status.push_str(" (senza microfono: solo ascolto)");
+        }
+        self.with_ui(move |ui| {
+            let items: Vec<VChanItem> = chans
+                .into_iter()
+                .map(|(id, name, joined, members)| VChanItem {
+                    id,
+                    name: name.into(),
+                    joined,
+                    members: ModelRc::new(VecModel::from(members)),
+                })
+                .collect();
+            ui.set_vchannels(ModelRc::new(VecModel::from(items)));
+            ui.set_in_voice(in_voice);
+            ui.set_muted(muted);
+            ui.set_deaf(deaf);
+            ui.set_voice_status(status.into());
+        });
+    }
+
+    fn push_all(&self) {
+        self.push_channels();
+        self.push_messages(true);
+        self.push_members();
+        self.push_voice();
+    }
+
+    fn update_speaking(&mut self) {
+        if !self.voice_joined {
+            if !self.speaking.is_empty() {
+                self.speaking.clear();
+                self.push_voice();
+            }
+            return;
+        }
+        const THRESHOLD: f32 = 0.02;
+        let mut now: HashSet<i64> = self
+            .shared
+            .mixer()
+            .levels()
+            .into_iter()
+            .filter(|(_, l)| *l > THRESHOLD)
+            .map(|(id, _)| id)
+            .collect();
+        if self.shared.my_level() > THRESHOLD {
+            now.insert(self.me_id());
+        }
+        if now != self.speaking {
+            self.speaking = now;
+            self.push_voice();
+        }
+    }
+
+    fn update_memory(&self) {
+        let text = match memory_stats::memory_stats() {
+            Some(m) => format!("memoria usata adesso: {} MB", m.physical_mem / (1024 * 1024)),
+            None => String::new(),
+        };
+        self.with_ui(move |ui| ui.set_memory(text.into()));
+    }
+
+    // ---------- WebSocket ----------
+
+    fn send_ws(&self, v: Value) -> bool {
+        match &self.ws_out {
+            Some(tx) if self.ready => tx.send(v.to_string()).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn connect(&mut self) {
+        self.gen += 1;
+        self.ready = false;
+        let (tx, rx) = unbounded_channel();
+        self.ws_out = Some(tx);
+        let url = config::ws_url(&self.cfg.server);
+        let token = self.cfg.token.clone();
+        let gen = self.gen;
+        let ev = self.ev.clone();
+        let host = self.cfg.server.clone();
+        self.status(format!("connessione a {host}..."), false);
+        tokio::spawn(ws_task(url, token, gen, ev, rx));
+    }
+
+    fn schedule_reconnect(&mut self) {
+        self.retry = (self.retry + 1).min(6);
+        let secs = 1u64 << self.retry.min(5);
+        self.reconnect_at = Some(tokio::time::Instant::now() + Duration::from_secs(secs));
+        self.status(format!("disconnesso, riprovo tra {secs} s"), true);
+    }
+
+    fn logged_out(&mut self, error: &str) {
+        self.stop_voice(false);
+        self.gen += 1;
+        self.ws_out = None;
+        self.ready = false;
+        self.reconnect_at = None;
+        self.cfg.token.clear();
+        self.cfg.save();
+        self.st = State::default();
+        let error = error.to_string();
+        self.with_ui(move |ui| {
+            ui.set_busy(false);
+            ui.set_error(error.into());
+            ui.set_password("".into());
+            ui.set_page("login".into());
+            ui.set_subtitle("chat e voce, senza browser".into());
+        });
+        self.status("", false);
+    }
+
+    fn on_ws(&mut self, text: &str) {
+        let Ok(m) = serde_json::from_str::<Value>(text) else { return };
+        let t = m.get("t").and_then(|t| t.as_str()).unwrap_or("");
+        let parse = |key: &str| m.get(key).cloned().unwrap_or(Value::Null);
+        match t {
+            "error" => {
+                let e = m.get("error").and_then(|e| e.as_str()).unwrap_or("errore");
+                if e == "non autenticato" {
+                    self.logged_out("Sessione scaduta: accedi di nuovo.");
+                }
+            }
+            "ready" => {
+                self.ready = true;
+                self.retry = 0;
+                self.st.me = serde_json::from_value(parse("user")).ok();
+                self.st.ice = ice_urls(&parse("ice"));
+                let server = self.cfg.server.clone();
+                let who = self.st.me.as_ref().map(|u| u.username.clone()).unwrap_or_default();
+                let account = format!("Connesso come {who} su {server}");
+                let host = server
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .to_string();
+                self.with_ui(move |ui| {
+                    ui.set_busy(false);
+                    ui.set_error("".into());
+                    ui.set_password("".into());
+                    ui.set_account(account.into());
+                    ui.set_subtitle(format!("{who} @ {host}").into());
+                    if ui.get_page() == "login" {
+                        ui.set_page("chat".into());
+                    }
+                });
+                self.status("connesso", false);
+                // Dopo una riconnessione la cronologia potrebbe essere cambiata.
+                self.st.messages.clear();
+                if let Some(c) = self.st.current {
+                    self.send_ws(json!({ "t": "load_history", "channel": c }));
+                }
+            }
+            "channels" => {
+                self.st.channels = serde_json::from_value(parse("channels")).unwrap_or_default();
+                let exists = self
+                    .st
+                    .current
+                    .is_some_and(|c| self.st.channels.iter().any(|ch| ch.id == c));
+                if !exists {
+                    self.st.current = None;
+                    if let Some(first) = self.st.channels.first().map(|c| c.id) {
+                        self.select(first);
+                    }
+                }
+                self.push_channels();
+                self.push_messages(false);
+            }
+            "directory" => {
+                self.st.roles = serde_json::from_value(parse("roles")).unwrap_or_default();
+                self.st.members = serde_json::from_value(parse("members")).unwrap_or_default();
+                self.push_all();
+            }
+            "presence" => {
+                self.st.online = serde_json::from_value::<Vec<i64>>(parse("online"))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                self.push_members();
+            }
+            "history" => {
+                let channel = m.get("channel").and_then(|c| c.as_i64()).unwrap_or(-1);
+                let list: Vec<Msg> = serde_json::from_value(parse("messages")).unwrap_or_default();
+                self.st.messages.insert(channel, list);
+                if Some(channel) == self.st.current {
+                    self.push_messages(true);
+                }
+            }
+            "message" => {
+                let Ok(msg) = serde_json::from_value::<Msg>(parse("message")) else { return };
+                let ch = msg.channel;
+                let mine = msg.user.id == self.me_id();
+                if let Some(list) = self.st.messages.get_mut(&ch) {
+                    if !list.iter().any(|x| x.id == msg.id) {
+                        list.push(msg);
+                    }
+                }
+                if Some(ch) == self.st.current {
+                    self.push_messages(true);
+                } else if !mine {
+                    self.st.unread.insert(ch);
+                    self.push_channels();
+                }
+            }
+            "message_edited" => {
+                let Ok(msg) = serde_json::from_value::<Msg>(parse("message")) else { return };
+                let ch = msg.channel;
+                if let Some(x) = self
+                    .st
+                    .messages
+                    .get_mut(&ch)
+                    .and_then(|l| l.iter_mut().find(|x| x.id == msg.id))
+                {
+                    *x = msg;
+                }
+                if Some(ch) == self.st.current {
+                    self.push_messages(false);
+                }
+            }
+            "message_deleted" => {
+                let ch = m.get("channel").and_then(|c| c.as_i64()).unwrap_or(-1);
+                let id = m.get("id").and_then(|c| c.as_i64()).unwrap_or(-1);
+                if let Some(l) = self.st.messages.get_mut(&ch) {
+                    l.retain(|x| x.id != id);
+                }
+                if Some(ch) == self.st.current {
+                    self.push_messages(false);
+                }
+            }
+            "notice" => {
+                let e = m.get("error").and_then(|e| e.as_str()).unwrap_or("").to_string();
+                self.status(e, true);
+            }
+            "voice_channels" => {
+                self.st.vchannels = serde_json::from_value(parse("channels")).unwrap_or_default();
+                self.push_voice();
+            }
+            "voice_state" => {
+                let v = m.get("v").and_then(|v| v.as_u64()).unwrap_or(0);
+                if v < self.st.vstate_v {
+                    return;
+                }
+                self.st.vstate_v = v;
+                self.st.vmembers = serde_json::from_value(parse("members")).unwrap_or_default();
+                // Chi è uscito dal nostro canale: si chiude la sua connessione.
+                if let (Some(ch), Some(session)) = (self.voice_channel, &self.voice) {
+                    if self.voice_joined {
+                        let here: HashSet<i64> = self
+                            .st
+                            .vmembers
+                            .iter()
+                            .filter(|m| m.channel == ch)
+                            .map(|m| m.id)
+                            .collect();
+                        for id in self.st.prev_voice.difference(&here) {
+                            session.send(VCmd::Remove(*id));
+                        }
+                    }
+                }
+                self.st.remember_voice(self.voice_channel);
+                self.push_voice();
+            }
+            "voice_joined" => {
+                self.voice_joined = true;
+                self.st.vstate_v = self.st.vstate_v.max(m.get("v").and_then(|v| v.as_u64()).unwrap_or(0));
+                if let Some(session) = &self.voice {
+                    if let Some(peers) = m.get("peers").and_then(|p| p.as_array()) {
+                        for p in peers {
+                            if let Some(id) = p.get("id").and_then(|i| i.as_i64()) {
+                                session.send(VCmd::Connect(id));
+                            }
+                        }
+                    }
+                }
+                self.st.remember_voice(self.voice_channel);
+                self.send_meta();
+                self.status("in chiamata", false);
+                self.push_voice();
+            }
+            "voice_error" | "voice_kicked" => {
+                let e = m
+                    .get("error")
+                    .or_else(|| m.get("reason"))
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("uscito dal canale vocale")
+                    .to_string();
+                self.stop_voice(false);
+                self.status(e, true);
+            }
+            "signal" => {
+                let from = m.get("from").and_then(|f| f.as_i64()).unwrap_or(-1);
+                if let (Some(session), true) = (&self.voice, self.voice_joined) {
+                    session.send(VCmd::Signal { from, data: parse("data") });
+                }
+            }
+            _ => {} // messaggi privati: non ancora nel client nativo
+        }
+    }
+
+    fn select(&mut self, id: i64) {
+        self.st.current = Some(id);
+        self.st.unread.remove(&id);
+        if !self.st.messages.contains_key(&id) {
+            self.send_ws(json!({ "t": "load_history", "channel": id }));
+        }
+    }
+
+    // ---------- voce ----------
+
+    fn send_meta(&self) {
+        let muted = self.shared.muted.load(Ordering::Relaxed);
+        let deaf = self.shared.deaf.load(Ordering::Relaxed);
+        self.send_ws(json!({ "t": "voice_meta", "muted": muted || deaf, "deaf": deaf, "cam": false, "screen": false }));
+    }
+
+    fn stop_voice(&mut self, tell_server: bool) {
+        if tell_server && self.voice_joined {
+            self.send_ws(json!({ "t": "voice_leave" }));
+        }
+        self.voice_gen += 1;
+        self.voice = None;
+        self.voice_channel = None;
+        self.voice_joined = false;
+        self.speaking.clear();
+        self.shared.mixer().clear();
+        self.push_voice();
+    }
+
+    fn join_voice(&mut self, channel: i64) {
+        if !self.ready || !self.can(P_VOICE) {
+            return;
+        }
+        if self.voice_channel == Some(channel) {
+            return;
+        }
+        self.stop_voice(true);
+        self.voice_channel = Some(channel);
+        self.voice_gen += 1;
+        let gen = self.voice_gen;
+        let ev = self.ev.clone();
+        let (vtx, mut vrx) = unbounded_channel::<VEvent>();
+        let ev2 = self.ev.clone();
+        tokio::spawn(async move {
+            while let Some(e) = vrx.recv().await {
+                if ev2.send(Ev::Voice(e)).is_err() {
+                    break;
+                }
+            }
+        });
+        let ice = self.st.ice.clone();
+        let shared = self.shared.clone();
+        let input = self.cfg.input_device.clone();
+        let output = self.cfg.output_device.clone();
+        for (id, vol) in &self.cfg.volumes {
+            shared.mixer().set_gain(*id, *vol as f32 / 100.0);
+        }
+        tokio::spawn(async move {
+            let r = voice::start(ice, shared, input, output, vtx).await;
+            let _ = ev.send(Ev::VoiceStarted(gen, r));
+        });
+        self.push_voice();
+    }
+
+    // ---------- azioni ----------
+
+    fn on_cmd(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Login {
+                server,
+                username,
+                password,
+                invite,
+                register,
+            } => {
+                let server = config::normalize_server(&server);
+                if server.len() < 10 || username.trim().is_empty() || password.is_empty() {
+                    self.with_ui(|ui| ui.set_error("Compila server, nome utente e password.".into()));
+                    return;
+                }
+                self.with_ui(|ui| {
+                    ui.set_busy(true);
+                    ui.set_error("".into());
+                });
+                let ev = self.ev.clone();
+                let user = username.trim().to_string();
+                tokio::task::spawn_blocking(move || {
+                    let invite = invite.trim();
+                    let invite = (!invite.is_empty()).then_some(invite);
+                    let r = api::auth(&server, &user, &password, invite, register);
+                    let _ = ev.send(Ev::Auth(r, server, user));
+                });
+            }
+            Cmd::Logout => {
+                let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
+                tokio::task::spawn_blocking(move || api::logout(&server, &token));
+                self.logged_out("");
+            }
+            Cmd::SelectChannel(id) => {
+                self.select(id);
+                self.push_channels();
+                self.push_messages(true);
+            }
+            Cmd::Send(text) => {
+                let text = text.trim().to_string();
+                if let (false, Some(ch)) = (text.is_empty(), self.st.current) {
+                    if !self.send_ws(json!({ "t": "send", "channel": ch, "text": text })) {
+                        self.status("non connesso: messaggio non inviato", true);
+                    }
+                }
+            }
+            Cmd::Edit(id, text) => {
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    self.send_ws(json!({ "t": "edit", "id": id, "text": text }));
+                }
+            }
+            Cmd::Delete(id) => {
+                self.send_ws(json!({ "t": "delete", "id": id }));
+            }
+            Cmd::VoiceJoin(id) => self.join_voice(id),
+            Cmd::VoiceLeave => {
+                self.stop_voice(true);
+                self.status("uscito dalla chiamata", false);
+            }
+            Cmd::ToggleMute => {
+                let deaf = self.shared.deaf.load(Ordering::Relaxed);
+                if deaf {
+                    // Come su Discord: riattivare il microfono riattiva anche le cuffie.
+                    self.shared.deaf.store(false, Ordering::Relaxed);
+                    self.shared.muted.store(false, Ordering::Relaxed);
+                } else {
+                    self.shared.muted.fetch_xor(true, Ordering::Relaxed);
+                }
+                self.send_meta();
+                self.push_voice();
+            }
+            Cmd::ToggleDeaf => {
+                self.shared.deaf.fetch_xor(true, Ordering::Relaxed);
+                self.send_meta();
+                self.push_voice();
+            }
+            Cmd::ToggleNoise => {
+                let on = !self.shared.noise.fetch_xor(true, Ordering::Relaxed);
+                self.cfg.noise = Some(on);
+                self.cfg.save();
+                self.with_ui(move |ui| ui.set_noise(on));
+            }
+            Cmd::PeerVolume(id, delta) => {
+                let v = (self.cfg.volumes.get(&id).copied().unwrap_or(100) + delta).clamp(0, 200);
+                if v == 100 {
+                    self.cfg.volumes.remove(&id);
+                } else {
+                    self.cfg.volumes.insert(id, v);
+                }
+                self.cfg.save();
+                self.shared.mixer().set_gain(id, v as f32 / 100.0);
+                self.push_voice();
+            }
+            Cmd::CycleInput(d) | Cmd::CycleOutput(d) => {
+                let input = matches!(cmd, Cmd::CycleInput(_));
+                let ev = self.ev.clone();
+                tokio::task::spawn_blocking(move || {
+                    let list = if input { audio::list_inputs() } else { audio::list_outputs() };
+                    let _ = ev.send(Ev::Devices(input, d, list));
+                });
+            }
+            Cmd::CreateInvite => {
+                let (server, token) = (self.cfg.server.clone(), self.cfg.token.clone());
+                let ev = self.ev.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = ev.send(Ev::Invite(api::create_invite(&server, &token)));
+                });
+            }
+        }
+    }
+
+    fn on_ev(&mut self, ev: Ev) {
+        match ev {
+            Ev::WsText(gen, text) if gen == self.gen => self.on_ws(&text),
+            Ev::WsClosed(gen) if gen == self.gen => {
+                let was_ready = self.ready;
+                self.ready = false;
+                self.ws_out = None;
+                // Il server ci toglie dalla chiamata quando cade la connessione.
+                if self.voice_channel.is_some() {
+                    self.stop_voice(false);
+                }
+                if self.cfg.token.is_empty() {
+                    return;
+                }
+                if !was_ready && self.st.me.is_none() {
+                    self.with_ui(|ui| ui.set_busy(false));
+                }
+                self.schedule_reconnect();
+            }
+            Ev::WsText(..) | Ev::WsClosed(_) => {}
+            Ev::Auth(r, server, username) => match r {
+                Ok(res) => {
+                    self.cfg.server = server;
+                    self.cfg.username = username;
+                    self.cfg.token = res.token;
+                    self.cfg.save();
+                    self.retry = 0;
+                    self.connect();
+                }
+                Err(e) => self.with_ui(move |ui| {
+                    ui.set_busy(false);
+                    ui.set_error(e.into());
+                }),
+            },
+            Ev::VoiceStarted(gen, r) => {
+                if gen != self.voice_gen {
+                    return; // nel frattempo si è usciti o cambiato canale
+                }
+                match r {
+                    Ok(session) => {
+                        self.voice = Some(session);
+                        let ch = self.voice_channel.unwrap_or(-1);
+                        if !self.send_ws(json!({ "t": "voice_join", "channel": ch })) {
+                            self.stop_voice(false);
+                        }
+                    }
+                    Err(e) => {
+                        self.voice_channel = None;
+                        self.status(format!("audio non disponibile: {e}"), true);
+                    }
+                }
+                self.push_voice();
+            }
+            Ev::Voice(VEvent::Signal { to, data }) => {
+                self.send_ws(json!({ "t": "signal", "to": to, "data": data }));
+            }
+            Ev::Invite(r) => match r {
+                Ok(code) => self.with_ui(move |ui| ui.set_invite_code(code.into())),
+                Err(e) => self.status(e, true),
+            },
+            Ev::Devices(input, d, list) => {
+                let current = if input { &self.cfg.input_device } else { &self.cfg.output_device };
+                // posizione 0 = predefinito di sistema
+                let mut options = vec![String::new()];
+                options.extend(list);
+                let pos = options.iter().position(|n| n == current).unwrap_or(0) as i32;
+                let next = (pos + d).rem_euclid(options.len() as i32) as usize;
+                let name = options[next].clone();
+                let label = dev_label(&name);
+                if input {
+                    self.cfg.input_device = name;
+                    self.with_ui(move |ui| ui.set_input_device(label.into()));
+                } else {
+                    self.cfg.output_device = name;
+                    self.with_ui(move |ui| ui.set_output_device(label.into()));
+                }
+                self.cfg.save();
+            }
+        }
+    }
+}
+
+impl State {
+    fn remember_voice(&mut self, ch: Option<i64>) {
+        self.prev_voice = match ch {
+            Some(ch) => self.vmembers.iter().filter(|m| m.channel == ch).map(|m| m.id).collect(),
+            None => HashSet::new(),
+        };
+    }
+}
+
+fn dev_label(name: &str) -> String {
+    if name.is_empty() {
+        "predefinito di sistema".into()
+    } else {
+        name.into()
+    }
+}
+
+/// Dal formato dei browser (`[{urls: [...]}]`) a un semplice elenco di indirizzi.
+fn ice_urls(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in v.as_array().into_iter().flatten() {
+        match s.get("urls") {
+            Some(Value::String(u)) => out.push(u.clone()),
+            Some(Value::Array(a)) => out.extend(a.iter().filter_map(|u| u.as_str().map(str::to_string))),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        out.push("stun:stun.l.google.com:19302".into());
+    }
+    out
+}
+
+async fn ws_task(
+    url: String,
+    token: String,
+    gen: u64,
+    ev: UnboundedSender<Ev>,
+    mut out: UnboundedReceiver<String>,
+) {
+    let stream = match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(url.as_str()),
+    )
+    .await
+    {
+        Ok(Ok((s, _))) => s,
+        Ok(Err(e)) => {
+            eprintln!("websocket: {e}");
+            let _ = ev.send(Ev::WsClosed(gen));
+            return;
+        }
+        Err(_) => {
+            let _ = ev.send(Ev::WsClosed(gen));
+            return;
+        }
+    };
+    let (mut w, mut r) = stream.split();
+    let auth = json!({ "t": "auth", "token": token }).to_string();
+    if w.send(Message::Text(auth.into())).await.is_err() {
+        let _ = ev.send(Ev::WsClosed(gen));
+        return;
+    }
+    // Un ping ogni tanto tiene viva la connessione attraverso proxy e router.
+    let mut ping = tokio::time::interval(Duration::from_secs(25));
+    ping.tick().await;
+    loop {
+        tokio::select! {
+            m = r.next() => match m {
+                Some(Ok(Message::Text(t))) => {
+                    if ev.send(Ev::WsText(gen, t.to_string())).is_err() { break; }
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            },
+            o = out.recv() => match o {
+                Some(s) => if w.send(Message::Text(s.into())).await.is_err() { break; },
+                None => { let _ = w.close().await; break; }
+            },
+            _ = ping.tick() => {
+                if w.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
+        }
+    }
+    let _ = ev.send(Ev::WsClosed(gen));
+}
