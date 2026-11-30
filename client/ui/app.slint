@@ -1,10 +1,11 @@
 import { ScrollView, ListView } from "std-widgets.slint";
-import { T, NavItem, Heading, Bullet, Btn, Link, Field } from "theme.slint";
+import { T, IconBtn, SectionLabel, NavRow, Avatar, Btn, Toggle, Link, Field } from "theme.slint";
 
 export struct ChanItem { id: int, name: string, active: bool, unread: bool }
 export struct MsgItem {
     id: int,
     author: string,
+    letter: string,
     color: color,
     time: string,
     text: string,
@@ -13,13 +14,30 @@ export struct MsgItem {
     can-delete: bool,
     edited: bool,
     day: string,
+    // stesso autore del messaggio precedente, a pochi minuti: niente intestazione
+    cont: bool,
 }
-export struct VMemberItem { id: int, name: string, me: bool, muted: bool, deaf: bool, speaking: bool, video: bool, volume: int }
+export struct VMemberItem {
+    id: int,
+    name: string,
+    letter: string,
+    color: color,
+    me: bool,
+    muted: bool,
+    deaf: bool,
+    speaking: bool,
+    cam: bool,
+    screen: bool,
+    watching: bool,
+    volume: int,
+}
 export struct VChanItem { id: int, name: string, joined: bool, members: [VMemberItem] }
-export struct MemberItem { id: int, name: string, color: color, online: bool, bio: string }
+export struct MemberItem { id: int, name: string, letter: string, color: color, online: bool, bio: string }
+export struct Tile { key: string, name: string, screen: bool, frame: image, live: bool }
 
-/// Schermata di accesso.
-component LoginPage inherits VerticalLayout {
+// ---------------------------------------------------------------- accesso
+
+component LoginView inherits Rectangle {
     in-out property <string> server;
     in-out property <string> username;
     in-out property <string> password;
@@ -27,142 +45,294 @@ component LoginPage inherits VerticalLayout {
     in-out property <bool> register-mode;
     in property <string> error;
     in property <bool> busy;
+    in property <string> status;
     callback submit();
 
-    padding: 45px;
-    spacing: 14px;
-    alignment: start;
-    Heading { text: root.register-mode ? "Registrati" : "Accedi"; }
-    Text {
-        text: root.register-mode
-            ? "Serve un codice invito, tranne per il primo account del server (che diventa admin)."
-            : "Entra nel tuo server Hstle.";
-        color: T.text;
-        wrap: word-wrap;
-    }
+    background: T.bg;
     VerticalLayout {
-        spacing: 14px;
-        max-width: 460px;
-        Text { text: "server"; color: T.dim; }
-        Field { text <=> root.server; placeholder: "https://esempio.ddns.net"; accepted => { u.focus-input(); } }
-        Text { text: "nome utente"; color: T.dim; }
-        u := Field { text <=> root.username; placeholder: "blip"; accepted => { p.focus-input(); } }
-        Text { text: "password"; color: T.dim; }
-        p := Field { text <=> root.password; password: true; accepted => { root.submit(); } }
-        if root.register-mode: Text { text: "codice invito"; color: T.dim; }
-        if root.register-mode: Field { text <=> root.invite; placeholder: "facoltativo per il primo account"; accepted => { root.submit(); } }
-        if root.error != "": Text { text: root.error; color: T.bad; wrap: word-wrap; }
+        alignment: center;
         HorizontalLayout {
-            spacing: 14px;
-            alignment: start;
-            Btn {
-                text: root.busy ? "attendi..." : root.register-mode ? "[ crea account ]" : "[ accedi ]";
-                primary: true;
-                enabled: !root.busy;
-                clicked => { root.submit(); }
-            }
-            Btn {
-                text: root.register-mode ? "ho già un account" : "registrati";
-                clicked => { root.register-mode = !root.register-mode; }
+            alignment: center;
+            Rectangle {
+                width: 440px;
+                background: T.panel;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: T.line;
+                VerticalLayout {
+                    padding: 36px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        alignment: start;
+                        Image { source: @image-url("../icon.png"); width: 56px; height: 56px; }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Text { text: "Hstle"; color: T.title; font-size: 30px; font-weight: 700; }
+                            Text {
+                                text: root.register-mode ? "crea un account" : "bentornato";
+                                color: T.text;
+                            }
+                        }
+                    }
+                    Rectangle { height: 8px; }
+                    SectionLabel { text: "SERVER"; }
+                    Field { text <=> root.server; placeholder: "https://esempio.ddns.net"; accepted => { u.focus-input(); } }
+                    SectionLabel { text: "NOME UTENTE"; }
+                    u := Field { text <=> root.username; accepted => { p.focus-input(); } }
+                    SectionLabel { text: "PASSWORD"; }
+                    p := Field { text <=> root.password; password: true; accepted => { root.submit(); } }
+                    if root.register-mode: SectionLabel { text: "CODICE INVITO"; }
+                    if root.register-mode: Field { text <=> root.invite; placeholder: "non serve per il primo account"; accepted => { root.submit(); } }
+                    if root.error != "": Text { text: root.error; color: T.bad; wrap: word-wrap; font-size: 13px; }
+                    Rectangle { height: 6px; }
+                    Btn {
+                        text: root.busy ? "attendi..." : root.register-mode ? "crea account" : "accedi";
+                        primary: true;
+                        enabled: !root.busy;
+                        clicked => { root.submit(); }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Link {
+                            text: root.register-mode ? "hai già un account? accedi" : "non hai un account? registrati";
+                            font-size: 13px;
+                            clicked => { root.register-mode = !root.register-mode; }
+                        }
+                    }
+                    if root.status != "": Text { text: root.status; color: T.dim; font-size: 12px; horizontal-alignment: center; }
+                }
             }
         }
     }
 }
 
-/// Colonna sinistra: canali di testo, canali vocali e controlli della chiamata.
-component SidePanel inherits VerticalLayout {
+// ---------------------------------------------------------------- barra laterale
+
+component Sidebar inherits Rectangle {
+    in property <string> me-name;
+    in property <string> me-letter;
+    in property <string> host;
     in property <[ChanItem]> channels;
     in property <[VChanItem]> vchannels;
     in property <bool> in-voice;
+    in property <bool> voice-ready;
+    in property <string> voice-name;
+    in property <string> voice-note;
     in property <bool> muted;
     in property <bool> deaf;
-    in property <bool> noise;
-    in property <string> voice-status;
+    in property <bool> me-speaking;
     in property <bool> can-voice;
+    in property <bool> settings-open;
+    in property <bool> connected;
     callback select-channel(int);
     callback voice-join(int);
     callback voice-leave();
     callback toggle-mute();
     callback toggle-deaf();
+    callback open-settings();
     callback peer-volume(int, int);
+    callback watch(int, bool);
 
-    spacing: 4px;
-    ScrollView {
-        vertical-stretch: 1;
-        VerticalLayout {
-            spacing: 2px;
-            alignment: start;
-            Heading { text: "Canali"; size: 19px; }
-            for c in root.channels: Bullet {
-                text: "#" + c.name;
-                active: c.active;
-                extra: c.unread ? "nuovi" : "";
-                clicked => { root.select-channel(c.id); }
-            }
-            Rectangle { height: 22px; }
-            Heading { text: "Voce"; size: 19px; }
-            for v in root.vchannels: VerticalLayout {
-                Bullet {
-                    text: "~ " + v.name;
-                    active: v.joined;
-                    extra: v.members.length > 0 ? v.members.length + "/8" : "";
-                    clickable: root.can-voice && !v.joined;
-                    clicked => { root.voice-join(v.id); }
+    width: 250px;
+    background: T.bg;
+    VerticalLayout {
+        // testata del server
+        Rectangle {
+            height: 56px;
+            background: T.bg-deep;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                Image { source: @image-url("../icon.png"); width: 28px; height: 28px; y: (parent.height - self.height) / 2; }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: "Hstle"; color: T.title; font-weight: 700; font-size: 16px; }
+                    Text { text: root.host; color: root.connected ? T.dim : T.bad; font-size: 11px; overflow: elide; }
                 }
-                for m in v.members: HorizontalLayout {
-                    padding-left: 34px;
-                    spacing: 8px;
-                    height: 26px;
-                    Text {
-                        text: m.speaking ? "▶" : "·";
-                        color: m.speaking ? T.ok : T.dim;
-                        vertical-alignment: center;
-                        width: 12px;
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: #00000055; }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                padding: 8px;
+                padding-top: 16px;
+                spacing: 2px;
+                HorizontalLayout { padding-left: 8px; padding-bottom: 4px; SectionLabel { text: "CANALI"; } }
+                for c in root.channels: NavRow {
+                    icon: @image-url("icons/hash.svg");
+                    text: c.name;
+                    active: c.active && !root.settings-open;
+                    strong: c.unread;
+                    badge: c.unread ? "nuovi" : "";
+                    clicked => { root.select-channel(c.id); }
+                }
+                Rectangle { height: 14px; }
+                HorizontalLayout { padding-left: 8px; padding-bottom: 4px; SectionLabel { text: "VOCE"; } }
+                for v in root.vchannels: VerticalLayout {
+                    NavRow {
+                        icon: @image-url("icons/speaker.svg");
+                        text: v.name;
+                        active: v.joined;
+                        badge: v.members.length > 0 ? v.members.length + "/8" : "";
+                        enabled: root.can-voice && !v.joined;
+                        clicked => { root.voice-join(v.id); }
                     }
-                    Text {
-                        text: m.name;
-                        color: m.speaking ? T.head : T.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        font-size: 14px;
-                    }
-                    Text {
-                        text: (m.deaf ? "[cuffie off]" : m.muted ? "[muto]" : "") + (m.video ? " [video]" : "");
-                        color: T.dim;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                    }
-                    if v.joined && !m.me: HorizontalLayout {
-                        spacing: 4px;
-                        Link { text: "-"; vertical-alignment: center; clicked => { root.peer-volume(m.id, -10); } }
-                        Text { text: m.volume + "%"; color: T.dim; font-size: 12px; vertical-alignment: center; min-width: 36px; horizontal-alignment: center; }
-                        Link { text: "+"; vertical-alignment: center; clicked => { root.peer-volume(m.id, 10); } }
+                    for m in v.members: Rectangle {
+                        height: 30px;
+                        border-radius: 4px;
+                        background: row.has-hover ? T.hover : transparent;
+                        row := TouchArea {}
+                        HorizontalLayout {
+                            padding-left: 30px;
+                            padding-right: 6px;
+                            spacing: 8px;
+                            Avatar { letter: m.letter; tint: m.color; size: 22px; speaking: m.speaking; y: (parent.height - self.height) / 2; }
+                            Text {
+                                text: m.name;
+                                color: m.speaking ? T.head : T.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                font-size: 13px;
+                            }
+                            if m.screen && !m.me && v.joined: Rectangle {
+                                width: live.preferred-width + 10px;
+                                height: 18px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: m.watching ? T.title : livetouch.has-hover ? T.bad.brighter(0.1) : T.bad;
+                                live := Text { text: m.watching ? "guardi" : "live"; color: T.bg; font-size: 10px; font-weight: 700; }
+                                livetouch := TouchArea { mouse-cursor: pointer; clicked => { root.watch(m.id, !m.watching); } }
+                            }
+                            if m.cam: Image { source: @image-url("icons/video.svg"); width: 14px; colorize: T.dim; }
+                            if m.deaf: Image { source: @image-url("icons/headphones-off.svg"); width: 14px; colorize: T.bad; }
+                            if m.muted && !m.deaf: Image { source: @image-url("icons/mic-off.svg"); width: 14px; colorize: T.bad; }
+                            if row.has-hover && v.joined && !m.me: HorizontalLayout {
+                                spacing: 3px;
+                                Link { text: "−"; font-size: 14px; vertical-alignment: center; clicked => { root.peer-volume(m.id, -10); } }
+                                Text { text: m.volume + "%"; color: T.dim; font-size: 11px; vertical-alignment: center; }
+                                Link { text: "+"; font-size: 14px; vertical-alignment: center; clicked => { root.peer-volume(m.id, 10); } }
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-    if root.in-voice: VerticalLayout {
-        vertical-stretch: 0;
-        spacing: 10px;
-        padding-top: 12px;
-        Rectangle { height: 1px; background: T.line; }
-        Text { text: root.voice-status; color: T.ok; font-size: 13px; wrap: word-wrap; }
-        HorizontalLayout {
-            spacing: 8px;
-            Btn { text: root.muted ? "mic off" : "mic on"; on: !root.muted; clicked => { root.toggle-mute(); } }
-            Btn { text: root.deaf ? "cuffie off" : "cuffie on"; on: !root.deaf; clicked => { root.toggle-deaf(); } }
-            Btn { text: "esci"; clicked => { root.voice-leave(); } }
+        // pannello della chiamata in corso
+        if root.in-voice: Rectangle {
+            height: 52px;
+            background: T.bg-deep;
+            Rectangle { y: 0; height: 1px; background: #00000055; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: root.voice-ready ? "voce connessa" : "connessione..."; color: root.voice-ready ? T.ok : T.title; font-weight: 700; font-size: 13px; }
+                    Text { text: root.voice-note != "" ? root.voice-note : root.voice-name; color: T.dim; font-size: 11px; overflow: elide; }
+                }
+                IconBtn { icon: @image-url("icons/hangup.svg"); danger: true; y: (parent.height - self.height) / 2; clicked => { root.voice-leave(); } }
+            }
+        }
+        // pannello utente
+        Rectangle {
+            height: 58px;
+            background: T.bg-deep;
+            Rectangle { y: 0; height: 1px; background: #00000055; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 8px;
+                Avatar { letter: root.me-letter; size: 34px; speaking: root.me-speaking; y: (parent.height - self.height) / 2; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: root.me-name; color: T.head; font-weight: 700; font-size: 13px; overflow: elide; }
+                    Text { text: root.connected ? "online" : "disconnesso"; color: root.connected ? T.ok : T.bad; font-size: 11px; }
+                }
+                IconBtn { icon: root.muted || root.deaf ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg"); danger: root.muted || root.deaf; size: 32px; y: (parent.height - self.height) / 2; clicked => { root.toggle-mute(); } }
+                IconBtn { icon: root.deaf ? @image-url("icons/headphones-off.svg") : @image-url("icons/headphones.svg"); danger: root.deaf; size: 32px; y: (parent.height - self.height) / 2; clicked => { root.toggle-deaf(); } }
+                IconBtn { icon: @image-url("icons/gear.svg"); active: root.settings-open; size: 32px; y: (parent.height - self.height) / 2; clicked => { root.open-settings(); } }
+            }
         }
     }
 }
 
-/// Messaggi del canale e casella di scrittura.
-component ChatPanel inherits VerticalLayout {
-    in property <string> title;
+// ---------------------------------------------------------------- video
+
+component VideoTile inherits Rectangle {
+    in property <Tile> tile;
+    in property <bool> big;
+    callback clicked();
+    background: #000000;
+    border-radius: 6px;
+    clip: true;
+    if root.tile.live: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.tile.frame;
+        image-fit: contain;
+    }
+    if !root.tile.live: Text { text: "in attesa del video..."; color: T.dim; font-size: 13px; }
+    Rectangle {
+        x: 8px;
+        y: parent.height - self.height - 8px;
+        width: label.preferred-width + 16px;
+        height: 24px;
+        border-radius: 4px;
+        background: #000000aa;
+        label := Text { text: (root.tile.screen ? "schermo · " : "") + root.tile.name; color: T.head; font-size: 12px; }
+    }
+    TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component Stage inherits Rectangle {
+    in property <[Tile]> tiles;
+    in property <Tile> main-tile;
+    in property <bool> has-main;
+    callback tile-clicked(string);
+    background: #141414;
+    min-height: 240px;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 10px;
+        if root.has-main: VideoTile {
+            vertical-stretch: 1;
+            min-height: 160px;
+            tile: root.main-tile;
+            big: true;
+            clicked => { root.tile-clicked(root.main-tile.key); }
+        }
+        if root.tiles.length > 0: HorizontalLayout {
+            spacing: 10px;
+            vertical-stretch: root.has-main ? 0 : 1;
+            min-height: root.has-main ? 110px : 160px;
+            max-height: root.has-main ? 110px : 10000px;
+            for t in root.tiles: VideoTile {
+                tile: t;
+                horizontal-stretch: 1;
+                clicked => { root.tile-clicked(t.key); }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- chat
+
+component ChatView inherits VerticalLayout {
     in property <[MsgItem]> messages;
     in property <bool> can-send;
+    in property <string> chan-name;
     in-out property <string> draft;
     in-out property <int> editing-id: -1;
     in-out property <int> confirm-id: -1;
@@ -173,101 +343,189 @@ component ChatPanel inherits VerticalLayout {
     public function scroll-bottom() {
         list.content-y = min(0px, list.visible-height - list.content-height);
     }
-    public function focus-input() { input.focus-input(); }
 
-    spacing: 10px;
-    Heading { text: root.title; }
     list := ListView {
         vertical-stretch: 1;
-        for m in root.messages: VerticalLayout {
-            padding-top: m.day != "" ? 4px : 2px;
-            padding-bottom: 6px;
-            padding-right: 14px;
-            if m.day != "": VerticalLayout {
-                padding-top: 10px;
-                padding-bottom: 8px;
-                Text { text: "— " + m.day + " —"; color: T.dim; font-size: 13px; horizontal-alignment: center; }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                Text { text: m.author; color: m.color; font-weight: 700; }
-                Text { text: m.time; color: T.dim; font-size: 13px; vertical-alignment: center; }
-                if m.edited: Text { text: "(modificato)"; color: T.dim; font-size: 12px; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
-                if m.mine && root.can-send: Link {
-                    text: "modifica";
-                    clicked => {
-                        root.editing-id = m.id;
-                        root.draft = m.text;
-                        input.focus-input();
-                    }
+        for m in root.messages: Rectangle {
+            height: col.preferred-height;
+            background: hov.has-hover ? #ffffff06 : transparent;
+            hov := TouchArea {}
+            col := VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: m.cont ? 1px : 10px;
+                padding-bottom: 1px;
+                if m.day != "": HorizontalLayout {
+                    padding-top: 8px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+                    Rectangle { height: 1px; y: 8px; background: T.line; horizontal-stretch: 1; }
+                    Text { text: m.day; color: T.dim; font-size: 12px; }
+                    Rectangle { height: 1px; y: 8px; background: T.line; horizontal-stretch: 1; }
                 }
-                if m.mine || m.can-delete: Link {
-                    text: root.confirm-id == m.id ? "sicuro? elimina" : "elimina";
-                    color: root.confirm-id == m.id ? T.bad : self.hovered ? T.title : T.dim;
-                    clicked => {
-                        if root.confirm-id == m.id {
-                            root.delete(m.id);
-                            root.confirm-id = -1;
-                        } else {
-                            root.confirm-id = m.id;
+                HorizontalLayout {
+                    spacing: 14px;
+                    // colonna dell'avatar (vuota nei messaggi di seguito)
+                    Rectangle {
+                        width: 36px;
+                        if !m.cont: Avatar { y: 2px; letter: m.letter; tint: m.color; size: 36px; }
+                        if m.cont && hov.has-hover: Text { y: 3px; text: m.time; color: T.dim; font-size: 10px; }
+                    }
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        if !m.cont: HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: m.author; color: m.color; font-weight: 700; }
+                            Text { text: m.time; color: T.dim; font-size: 12px; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            if m.text != "": TextInput {
+                                text: m.text;
+                                read-only: true;
+                                wrap: word-wrap;
+                                color: T.text;
+                                font-size: 14px;
+                                selection-background-color: #5a2a36;
+                                horizontal-stretch: 1;
+                            }
+                            if m.text == "": Rectangle { horizontal-stretch: 1; }
+                            if m.edited: Text { text: "(modificato)"; color: T.dim; font-size: 11px; vertical-alignment: top; }
+                        }
+                        if m.file != "": HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                height: 40px;
+                                width: fl.preferred-width + 28px;
+                                border-radius: 4px;
+                                border-width: 1px;
+                                border-color: T.line;
+                                background: T.field;
+                                fl := Text { text: "allegato: " + m.file; color: T.title; font-size: 13px; }
+                            }
                         }
                     }
                 }
             }
-            if m.text != "": TextInput {
-                text: m.text;
-                read-only: true;
-                wrap: word-wrap;
-                color: T.text;
-                font-size: 15px;
-                selection-background-color: #5a2a36;
+            // azioni sul messaggio, al passaggio del mouse
+            if hov.has-hover && (m.mine || m.can-delete): Rectangle {
+                x: parent.width - self.width - 20px;
+                y: 2px;
+                width: acts.preferred-width + 16px;
+                height: 24px;
+                border-radius: 4px;
+                background: T.panel.darker(0.2);
+                border-width: 1px;
+                border-color: T.line;
+                acts := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 12px;
+                    if m.mine && root.can-send: Link {
+                        text: "modifica";
+                        vertical-alignment: center;
+                        clicked => {
+                            root.editing-id = m.id;
+                            root.draft = m.text;
+                            input.focus-input();
+                        }
+                    }
+                    Link {
+                        text: root.confirm-id == m.id ? "sicuro?" : "elimina";
+                        vertical-alignment: center;
+                        color: root.confirm-id == m.id ? T.bad : self.hovered ? T.bad : T.dim;
+                        clicked => {
+                            if root.confirm-id == m.id {
+                                root.delete(m.id);
+                                root.confirm-id = -1;
+                            } else {
+                                root.confirm-id = m.id;
+                            }
+                        }
+                    }
+                }
             }
-            if m.file != "": Text { text: "[allegato] " + m.file; color: T.title; font-size: 14px; wrap: word-wrap; }
         }
     }
-    if root.editing-id >= 0: HorizontalLayout {
-        spacing: 12px;
-        Text { text: "modifichi un messaggio"; color: T.title; font-size: 13px; }
-        Link {
-            text: "annulla";
-            clicked => { root.editing-id = -1; root.draft = ""; }
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-bottom: 18px;
+        padding-top: 6px;
+        spacing: 6px;
+        if root.editing-id >= 0: HorizontalLayout {
+            spacing: 12px;
+            Text { text: "modifichi un messaggio · invio per salvare"; color: T.title; font-size: 12px; }
+            Link { text: "annulla"; clicked => { root.editing-id = -1; root.draft = ""; } }
         }
-    }
-    input := Field {
-        text <=> root.draft;
-        placeholder: root.can-send ? "scrivi in " + root.title + " e premi invio" : "non puoi scrivere qui";
-        accepted => {
-            if root.editing-id >= 0 {
-                root.edit(root.editing-id, root.draft);
-                root.editing-id = -1;
-            } else {
-                root.send(root.draft);
+        input := Field {
+            height: 44px;
+            text <=> root.draft;
+            placeholder: root.can-send ? "scrivi in #" + root.chan-name : "non puoi scrivere in questo canale";
+            accepted => {
+                if root.editing-id >= 0 {
+                    root.edit(root.editing-id, root.draft);
+                    root.editing-id = -1;
+                } else {
+                    root.send(root.draft);
+                }
+                root.draft = "";
             }
-            root.draft = "";
         }
     }
 }
 
-component MembersPanel inherits VerticalLayout {
+component MembersView inherits Rectangle {
     in property <[MemberItem]> members;
-    Heading { text: "Membri"; size: 19px; }
+    in property <int> online-count;
+    width: 220px;
+    background: T.side;
     ScrollView {
-        vertical-stretch: 1;
         VerticalLayout {
             alignment: start;
-            for m in root.members: HorizontalLayout {
-                height: 28px;
-                spacing: 10px;
-                padding-left: 6px;
-                Text { text: m.online ? "●" : "○"; color: m.online ? T.ok : T.dim; vertical-alignment: center; font-size: 12px; }
-                Text { text: m.name; color: m.online ? m.color : T.dim; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; horizontal-alignment: left; }
+            padding: 10px;
+            padding-top: 18px;
+            spacing: 2px;
+            HorizontalLayout { padding-left: 6px; padding-bottom: 6px; SectionLabel { text: "ONLINE — " + root.online-count; } }
+            for m in root.members: Rectangle {
+                height: 40px;
+                border-radius: 4px;
+                background: mt.has-hover ? T.hover : transparent;
+                opacity: m.online ? 1 : 0.45;
+                mt := TouchArea {}
+                HorizontalLayout {
+                    padding-left: 6px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 30px;
+                        Avatar { letter: m.letter; tint: m.color; size: 30px; y: (parent.height - self.height) / 2; }
+                        Rectangle {
+                            x: 22px;
+                            y: parent.height / 2 + 6px;
+                            width: 11px;
+                            height: 11px;
+                            border-radius: 6px;
+                            background: m.online ? T.ok : T.dim;
+                            border-width: 2px;
+                            border-color: T.side;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: m.name; color: m.color; overflow: elide; font-size: 14px; }
+                        if m.bio != "": Text { text: m.bio; color: T.dim; overflow: elide; font-size: 11px; }
+                    }
+                }
             }
         }
     }
 }
 
-component SettingsPage inherits VerticalLayout {
+// ---------------------------------------------------------------- impostazioni
+
+component SettingsView inherits Rectangle {
     in property <string> account;
     in property <bool> noise;
     in property <string> input-device;
@@ -280,68 +538,103 @@ component SettingsPage inherits VerticalLayout {
     callback cycle-output(int);
     callback create-invite();
     callback logout();
+    callback close();
 
-    padding: 45px;
-    spacing: 14px;
-    alignment: start;
-    Heading { text: "Audio"; }
-    HorizontalLayout {
-        spacing: 14px;
-        alignment: start;
-        Text { text: "riduzione del rumore"; color: T.text; vertical-alignment: center; min-width: 230px; }
-        Btn { text: root.noise ? "[ attiva ]" : "[ spenta ]"; on: root.noise; clicked => { root.toggle-noise(); } }
+    background: T.panel;
+    ScrollView {
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: min(640px, root.width - 60px);
+                padding-top: 40px;
+                padding-bottom: 40px;
+                spacing: 14px;
+                alignment: start;
+                HorizontalLayout {
+                    Text { text: "Impostazioni"; color: T.head; font-size: 24px; font-weight: 700; horizontal-stretch: 1; }
+                    IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.close(); } }
+                }
+                Rectangle { height: 10px; }
+                SectionLabel { text: "VOCE"; }
+                Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: T.field;
+                    HorizontalLayout {
+                        padding: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Riduzione del rumore"; color: T.head; }
+                            Text { text: "toglie ventole, tastiera e rumori di fondo (RNNoise)"; color: T.dim; font-size: 12px; }
+                        }
+                        Toggle { on: root.noise; y: (parent.height - self.height) / 2; toggled => { root.toggle-noise(); } }
+                    }
+                }
+                for row[i] in [
+                    { label: "Microfono", value: root.input-device },
+                    { label: "Uscita audio", value: root.output-device },
+                ]: Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: T.field;
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: row.label; color: T.head; }
+                            Text { text: row.value; color: T.title; font-size: 12px; overflow: elide; }
+                        }
+                        IconBtn { icon: @image-url("icons/hash.svg"); visible: false; width: 0px; }
+                        Btn { text: "<"; y: (parent.height - self.height) / 2; clicked => { if i == 0 { root.cycle-input(-1); } else { root.cycle-output(-1); } } }
+                        Btn { text: ">"; y: (parent.height - self.height) / 2; clicked => { if i == 0 { root.cycle-input(1); } else { root.cycle-output(1); } } }
+                    }
+                }
+                Text { text: "Un dispositivo nuovo si usa dalla prossima volta che entri in un canale vocale. L'eco non viene ancora cancellata: meglio le cuffie."; color: T.dim; font-size: 12px; wrap: word-wrap; }
+                Rectangle { height: 16px; }
+                SectionLabel { text: "ACCOUNT"; }
+                Text { text: root.account; color: T.text; wrap: word-wrap; }
+                if root.can-invite: HorizontalLayout {
+                    spacing: 14px;
+                    alignment: start;
+                    Btn { text: "crea invito"; clicked => { root.create-invite(); } }
+                    if root.invite-code != "": TextInput { text: root.invite-code; read-only: true; color: T.title; font-size: 16px; vertical-alignment: center; }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    Btn { text: "esci dall'account"; clicked => { root.logout(); } }
+                }
+                Rectangle { height: 16px; }
+                SectionLabel { text: "INFO"; }
+                Text { text: "Hstle client nativo · Rust + Slint" + (root.memory != "" ? " · " + root.memory : ""); color: T.dim; font-size: 12px; wrap: word-wrap; }
+            }
+        }
     }
-    HorizontalLayout {
-        spacing: 14px;
-        alignment: start;
-        Text { text: "microfono"; color: T.text; vertical-alignment: center; min-width: 230px; }
-        Btn { text: "<"; clicked => { root.cycle-input(-1); } }
-        Text { text: root.input-device; color: T.title; vertical-alignment: center; overflow: elide; max-width: 420px; }
-        Btn { text: ">"; clicked => { root.cycle-input(1); } }
-    }
-    HorizontalLayout {
-        spacing: 14px;
-        alignment: start;
-        Text { text: "uscita"; color: T.text; vertical-alignment: center; min-width: 230px; }
-        Btn { text: "<"; clicked => { root.cycle-output(-1); } }
-        Text { text: root.output-device; color: T.title; vertical-alignment: center; overflow: elide; max-width: 420px; }
-        Btn { text: ">"; clicked => { root.cycle-output(1); } }
-    }
-    Text { text: "I dispositivi nuovi si usano dalla prossima volta che entri in un canale vocale. Usa le cuffie: l'eco non viene ancora cancellata."; color: T.dim; font-size: 13px; wrap: word-wrap; }
-    Rectangle { height: 16px; }
-    Heading { text: "Account"; }
-    Text { text: root.account; color: T.text; wrap: word-wrap; }
-    if root.can-invite: HorizontalLayout {
-        spacing: 14px;
-        alignment: start;
-        Btn { text: "[ crea invito ]"; clicked => { root.create-invite(); } }
-        if root.invite-code != "": TextInput { text: root.invite-code; read-only: true; color: T.title; font-size: 16px; vertical-alignment: center; }
-    }
-    HorizontalLayout {
-        alignment: start;
-        Btn { text: "esci dall'account"; clicked => { root.logout(); } }
-    }
-    Rectangle { height: 16px; }
-    Heading { text: "Info"; }
-    Text { text: "Hstle client nativo · Slint + Rust · " + root.memory; color: T.dim; font-size: 13px; wrap: word-wrap; }
 }
+
+// ---------------------------------------------------------------- finestra
 
 export component AppWindow inherits Window {
     title: "Hstle";
     icon: @image-url("../icon.png");
-    background: T.bg;
+    background: T.panel;
     default-font-family: T.font;
-    default-font-size: 15px;
-    preferred-width: 1180px;
-    preferred-height: 760px;
-    min-width: 820px;
+    default-font-size: 14px;
+    preferred-width: 1240px;
+    preferred-height: 780px;
+    min-width: 860px;
     min-height: 520px;
 
     // --- stato impostato da Rust ---
-    in-out property <string> page: "login"; // login | chat | settings
-    in property <string> subtitle: "chat e voce, senza browser";
+    in-out property <string> page: "login"; // login | chat
+    in-out property <bool> settings-open;
+    in-out property <bool> show-members: true;
+    in property <string> host;
     in property <string> status;
     in property <bool> status-bad;
+    in property <bool> connected;
     in property <bool> busy;
     in property <string> error;
     in-out property <string> server;
@@ -349,25 +642,34 @@ export component AppWindow inherits Window {
     in-out property <string> password;
     in-out property <string> invite;
     in-out property <bool> register-mode;
+    in property <string> me-name;
+    in property <string> me-letter;
+    in property <bool> me-speaking;
 
     in property <[ChanItem]> channels;
-    in property <string> chan-title: "#";
+    in property <string> chan-name;
     in property <[MsgItem]> messages;
     in property <[VChanItem]> vchannels;
     in property <[MemberItem]> members;
+    in property <int> online-count;
     in property <bool> can-send;
     in property <bool> can-voice;
     in property <bool> can-invite;
     in property <bool> in-voice;
+    in property <bool> voice-ready;
+    in property <string> voice-name;
+    in property <string> voice-note;
     in property <bool> muted;
     in property <bool> deaf;
     in property <bool> noise: true;
-    in property <string> voice-status;
     in property <string> input-device: "predefinito";
     in property <string> output-device: "predefinito";
     in property <string> account;
     in property <string> invite-code;
     in property <string> memory;
+    in property <[Tile]> tiles;
+    in property <Tile> main-tile;
+    in property <bool> has-main;
 
     // --- azioni verso Rust ---
     callback login(string, string, string, string, bool);
@@ -385,129 +687,120 @@ export component AppWindow inherits Window {
     callback cycle-input(int);
     callback cycle-output(int);
     callback create-invite();
+    callback watch(int, bool);
+    callback tile-clicked(string);
 
     public function scroll-bottom() { chat.scroll-bottom(); }
 
-    VerticalLayout {
-        // Testata come sul sito: immagine, titolo grande color salmone, sottotitolo.
-        HorizontalLayout {
-            padding-left: 43px;
-            padding-top: 25px;
-            padding-right: 43px;
-            spacing: 24px;
-            Image {
-                source: @image-url("../icon.png");
-                width: 80px;
-                height: 80px;
-            }
-            VerticalLayout {
-                alignment: center;
-                spacing: 14px;
-                Text { text: "Hstle"; color: T.title; font-size: 36px; font-weight: 700; }
-                Text { text: root.subtitle; color: T.text; font-size: 16px; overflow: elide; }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            Text {
-                text: root.status;
-                color: root.status-bad ? T.bad : T.dim;
-                font-size: 13px;
-                vertical-alignment: center;
-                horizontal-alignment: right;
-                overflow: elide;
-            }
+    if root.page == "login": LoginView {
+        server <=> root.server;
+        username <=> root.username;
+        password <=> root.password;
+        invite <=> root.invite;
+        register-mode <=> root.register-mode;
+        error: root.error;
+        busy: root.busy;
+        status: root.status;
+        submit => { root.login(root.server, root.username, root.password, root.invite, root.register-mode); }
+    }
+
+    HorizontalLayout {
+        visible: root.page != "login";
+        Sidebar {
+            me-name: root.me-name;
+            me-letter: root.me-letter;
+            me-speaking: root.me-speaking;
+            host: root.host;
+            connected: root.connected;
+            channels: root.channels;
+            vchannels: root.vchannels;
+            in-voice: root.in-voice;
+            voice-ready: root.voice-ready;
+            voice-name: root.voice-name;
+            voice-note: root.voice-note;
+            muted: root.muted;
+            deaf: root.deaf;
+            can-voice: root.can-voice;
+            settings-open: root.settings-open;
+            select-channel(id) => { root.settings-open = false; root.select-channel(id); }
+            voice-join(id) => { root.voice-join(id); }
+            voice-leave => { root.voice-leave(); }
+            toggle-mute => { root.toggle-mute(); }
+            toggle-deaf => { root.toggle-deaf(); }
+            open-settings => { root.settings-open = !root.settings-open; }
+            peer-volume(id, d) => { root.peer-volume(id, d); }
+            watch(id, on) => { root.watch(id, on); }
         }
-        // Menu
-        HorizontalLayout {
-            padding-left: 43px;
-            padding-top: 20px;
-            padding-bottom: 14px;
-            spacing: 18px;
-            alignment: start;
-            if root.page == "login": NavItem { text: "accedi"; active: true; }
-            if root.page != "login": NavItem {
-                text: "chat";
-                active: root.page == "chat";
-                clicked => { root.page = "chat"; }
-            }
-            if root.page != "login": NavItem {
-                text: "impostazioni";
-                active: root.page == "settings";
-                clicked => { root.page = "settings"; }
-            }
-        }
-        Rectangle { height: 1px; background: T.line; }
-        Rectangle { height: 30px; }
-        // Pannello grigio, staccato a sinistra come sul sito
-        HorizontalLayout {
-            padding-left: 28px;
-            vertical-stretch: 1;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            // barra del canale
             Rectangle {
-                background: T.panel;
-                if root.page == "login": LoginPage {
-                    width: parent.width;
-                    height: parent.height;
-                    server <=> root.server;
-                    username <=> root.username;
-                    password <=> root.password;
-                    invite <=> root.invite;
-                    register-mode <=> root.register-mode;
-                    error: root.error;
-                    busy: root.busy;
-                    submit => { root.login(root.server, root.username, root.password, root.invite, root.register-mode); }
-                }
-                if root.page == "settings": SettingsPage {
-                    width: parent.width;
-                    height: parent.height;
-                    account: root.account;
-                    noise: root.noise;
-                    input-device: root.input-device;
-                    output-device: root.output-device;
-                    can-invite: root.can-invite;
-                    invite-code: root.invite-code;
-                    memory: root.memory;
-                    toggle-noise => { root.toggle-noise(); }
-                    cycle-input(d) => { root.cycle-input(d); }
-                    cycle-output(d) => { root.cycle-output(d); }
-                    create-invite => { root.create-invite(); }
-                    logout => { root.logout(); }
-                }
+                height: 56px;
                 HorizontalLayout {
-                    visible: root.page == "chat";
-                    padding: 30px;
-                    padding-left: 45px;
-                    spacing: 34px;
-                    SidePanel {
-                        width: 270px;
-                        channels: root.channels;
-                        vchannels: root.vchannels;
-                        in-voice: root.in-voice;
-                        muted: root.muted;
-                        deaf: root.deaf;
-                        noise: root.noise;
-                        voice-status: root.voice-status;
-                        can-voice: root.can-voice;
-                        select-channel(id) => { root.select-channel(id); }
-                        voice-join(id) => { root.voice-join(id); }
-                        voice-leave => { root.voice-leave(); }
-                        toggle-mute => { root.toggle-mute(); }
-                        toggle-deaf => { root.toggle-deaf(); }
-                        peer-volume(id, d) => { root.peer-volume(id, d); }
-                    }
-                    chat := ChatPanel {
+                    padding-left: 18px;
+                    padding-right: 12px;
+                    spacing: 10px;
+                    Image { source: @image-url("icons/hash.svg"); width: 20px; colorize: T.dim; }
+                    Text { text: root.chan-name; color: T.head; font-weight: 700; font-size: 16px; vertical-alignment: center; }
+                    Text {
+                        text: root.status;
+                        color: root.status-bad ? T.bad : T.dim;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        overflow: elide;
                         horizontal-stretch: 1;
-                        title: root.chan-title;
-                        messages: root.messages;
-                        can-send: root.can-send;
-                        send(t) => { root.send(t); }
-                        edit(id, t) => { root.edit(id, t); }
-                        delete(id) => { root.delete(id); }
                     }
-                    MembersPanel {
-                        width: 200px;
-                        members: root.members;
+                    IconBtn {
+                        icon: @image-url("icons/users.svg");
+                        active: root.show-members;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.show-members = !root.show-members; }
                     }
                 }
+                Rectangle { y: parent.height - 1px; height: 1px; background: #00000066; }
+            }
+            if root.has-main || root.tiles.length > 0: Stage {
+                vertical-stretch: 3;
+                tiles: root.tiles;
+                main-tile: root.main-tile;
+                has-main: root.has-main;
+                tile-clicked(k) => { root.tile-clicked(k); }
+            }
+            chat := ChatView {
+                vertical-stretch: 2;
+                min-height: 200px;
+                messages: root.messages;
+                can-send: root.can-send;
+                chan-name: root.chan-name;
+                send(t) => { root.send(t); }
+                edit(id, t) => { root.edit(id, t); }
+                delete(id) => { root.delete(id); }
             }
         }
+        if root.show-members: MembersView {
+            members: root.members;
+            online-count: root.online-count;
+        }
+    }
+    // Le impostazioni coprono l'area a destra della barra laterale.
+    if root.settings-open && root.page != "login": SettingsView {
+        x: 250px;
+        y: 0px;
+        width: root.width - 250px;
+        height: root.height;
+        account: root.account;
+        noise: root.noise;
+        input-device: root.input-device;
+        output-device: root.output-device;
+        can-invite: root.can-invite;
+        invite-code: root.invite-code;
+        memory: root.memory;
+        toggle-noise => { root.toggle-noise(); }
+        cycle-input(d) => { root.cycle-input(d); }
+        cycle-output(d) => { root.cycle-output(d); }
+        create-invite => { root.create-invite(); }
+        logout => { root.logout(); }
+        close => { root.settings-open = false; }
     }
 }

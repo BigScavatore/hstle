@@ -11,6 +11,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 pub const RATE: u32 = 48_000;
+/// L'audio dello schermo di una persona sta nel mixer con l'id + questo valore.
+pub const SCREEN_AUDIO: i64 = 1 << 40;
 /// 20 ms a 48 kHz: un pacchetto Opus.
 pub const FRAME: usize = 960;
 /// Sotto questa soglia si aspetta prima di riprodurre (assorbe il jitter di rete).

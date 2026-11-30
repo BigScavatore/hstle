@@ -6,18 +6,20 @@
 //!   schermo, audio dello schermo;
 //! - i messaggi di segnalazione sono `{sdp, session}`, `{candidate}` e `{watch}`.
 //!
-//! Per ora il client nativo usa solo la prima corsia (la voce): camera e schermo
-//! vengono rifiutati nell'offerta, quindi non consumano banda.
+//! Il client nativo manda solo la voce; riceve voce, webcam, schermo e audio dello
+//! schermo. Il video è solo H.264 baseline (quello che i browser codificano di default).
 
 use crate::audio::{self, Shared};
+use crate::video::{self, FrameSink};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 use str0m::format::Codec;
-use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
+use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -59,6 +61,7 @@ pub async fn start(
     input: String,
     output: String,
     events: UnboundedSender<VEvent>,
+    sink: FrameSink,
 ) -> Result<Session, String> {
     let (sock, host, srflx) = tokio::task::spawn_blocking(move || gather(&ice_urls))
         .await
@@ -78,6 +81,7 @@ pub async fn start(
         srflx,
         shared,
         events,
+        sink,
         peers: HashMap::new(),
         early_ice: HashMap::new(),
         rtp_time: 0,
@@ -174,6 +178,8 @@ struct Peer {
     offerer: bool,
     pending: Option<SdpPendingOffer>,
     has_remote: bool,
+    /// Le corsie in ordine: 0 microfono, 1 webcam, 2 schermo, 3 audio dello schermo.
+    lanes: Vec<Mid>,
     mic: Option<Mid>,
     pt: Option<Pt>,
     ice_queue: Vec<Candidate>,
@@ -182,6 +188,11 @@ struct Peer {
     lost_since: Option<Instant>,
     timeout: Instant,
     dec: opus::Decoder,
+    dec_sa: opus::Decoder,
+    /// Decoder video di webcam e schermo (si avviano al primo pacchetto).
+    cam: Option<video::Decoder>,
+    screen: Option<video::Decoder>,
+    sink: FrameSink,
 }
 
 struct Engine {
@@ -190,6 +201,7 @@ struct Engine {
     srflx: Option<SocketAddr>,
     shared: Arc<Shared>,
     events: UnboundedSender<VEvent>,
+    sink: FrameSink,
     peers: HashMap<i64, Peer>,
     /// Candidati arrivati prima dell'offerta.
     early_ice: HashMap<i64, Vec<Candidate>>,
@@ -202,7 +214,11 @@ fn random_session() -> String {
 
 impl Engine {
     fn new_rtc(&self) -> Rtc {
-        let mut rtc = Rtc::builder().build(Instant::now());
+        // Solo Opus e H.264 constrained baseline: è quello che decodifichiamo.
+        let mut cfg = Rtc::builder().clear_codecs().enable_opus(true, false);
+        cfg.codec_config().add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+        cfg.codec_config().add_h264(127.into(), Some(121.into()), true, 0x42001f);
+        let mut rtc = cfg.build(Instant::now());
         if let Ok(c) = Candidate::host(self.host, "udp") {
             rtc.add_local_candidate(c);
         }
@@ -216,12 +232,14 @@ impl Engine {
 
     fn new_peer(&self, rtc: Rtc, session: String, offerer: bool) -> Option<Peer> {
         let dec = opus::Decoder::new(audio::RATE, opus::Channels::Mono).ok()?;
+        let dec_sa = opus::Decoder::new(audio::RATE, opus::Channels::Mono).ok()?;
         Some(Peer {
             rtc,
             session,
             offerer,
             pending: None,
             has_remote: false,
+            lanes: Vec::new(),
             mic: None,
             pt: None,
             ice_queue: Vec::new(),
@@ -230,6 +248,10 @@ impl Engine {
             lost_since: None,
             timeout: Instant::now(),
             dec,
+            dec_sa,
+            cam: None,
+            screen: None,
+            sink: self.sink.clone(),
         })
     }
 
@@ -242,22 +264,25 @@ impl Engine {
             p.rtc.disconnect();
             let _ = drain(&self.sock, &self.shared, id, &mut p);
         }
-        self.shared.mixer().remove(id);
+        let mut mixer = self.shared.mixer();
+        mixer.remove(id);
+        mixer.remove(id + audio::SCREEN_AUDIO);
     }
 
-    /// Siamo noi a proporre la connessione: quattro corsie come il browser, ma solo la voce attiva.
+    /// Siamo noi a proporre la connessione: quattro corsie come il browser; mandiamo solo la voce.
     fn connect(&mut self, id: i64) {
         self.remove(id);
         let mut rtc = self.new_rtc();
         let mut api = rtc.sdp_api();
         let mic = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-        api.add_media(MediaKind::Video, Direction::Inactive, None, None, None);
-        api.add_media(MediaKind::Video, Direction::Inactive, None, None, None);
-        api.add_media(MediaKind::Audio, Direction::Inactive, None, None, None);
+        let cam = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let scr = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let sa = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
         let Some((offer, pending)) = api.apply() else { return };
         let session = random_session();
         let Some(mut peer) = self.new_peer(rtc, session.clone(), true) else { return };
         peer.mic = Some(mic);
+        peer.lanes = vec![mic, cam, scr, sa];
         peer.pending = Some(pending);
         peer.ice_queue = self.early_ice.remove(&id).unwrap_or_default();
         peer.timeout = drain(&self.sock, &self.shared, id, &mut peer);
@@ -413,6 +438,7 @@ impl Engine {
                         if p.timeout <= now && p.rtc.handle_input(Input::Timeout(now)).is_ok() {
                             p.timeout = drain(&self.sock, &self.shared, *id, p);
                         }
+                        request_keyframes(&self.sock, &self.shared, *id, p);
                     }
                 }
             }
@@ -439,6 +465,25 @@ impl Engine {
             let _ = drain(&self.sock, &self.shared, id, &mut p);
         }
         self.shared.mixer().clear();
+    }
+}
+
+/// Se un decoder video ha perso il filo, chiede a chi trasmette un fotogramma completo.
+fn request_keyframes(sock: &tokio::net::UdpSocket, shared: &Shared, id: i64, p: &mut Peer) {
+    if !p.connected {
+        return;
+    }
+    for lane in [1usize, 2] {
+        let dec = if lane == 2 { &p.screen } else { &p.cam };
+        let Some(dec) = dec else { continue };
+        if !dec.need_key.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        let Some(mid) = p.lanes.get(lane).copied() else { continue };
+        if let Some(mut w) = p.rtc.writer(mid) {
+            let _ = w.request_keyframe(None, KeyframeRequestKind::Pli);
+            p.timeout = drain(sock, shared, id, p);
+        }
     }
 }
 
@@ -471,17 +516,34 @@ fn drain(sock: &tokio::net::UdpSocket, shared: &Shared, id: i64, p: &mut Peer) -
             }
             Ok(Output::Event(e)) => match e {
                 Event::MediaAdded(m) => {
+                    p.lanes.push(m.mid);
                     if m.kind == MediaKind::Audio && p.mic.is_none() {
                         p.mic = Some(m.mid);
                     }
                 }
-                Event::MediaData(d) => {
-                    if Some(d.mid) == p.mic {
+                Event::MediaData(d) => match p.lanes.iter().position(|m| *m == d.mid) {
+                    Some(0) => {
                         if let Ok(n) = p.dec.decode_float(&d.data, &mut pcm, false) {
                             shared.mixer().push(id, &pcm[..n]);
                         }
                     }
-                }
+                    Some(3) => {
+                        if let Ok(n) = p.dec_sa.decode_float(&d.data, &mut pcm, false) {
+                            shared.mixer().push(id + audio::SCREEN_AUDIO, &pcm[..n]);
+                        }
+                    }
+                    Some(lane @ (1 | 2)) => {
+                        let screen = lane == 2;
+                        let slot = if screen { &mut p.screen } else { &mut p.cam };
+                        if slot.is_none() {
+                            *slot = video::Decoder::start(id, screen, p.sink.clone());
+                        }
+                        if let Some(dec) = slot {
+                            dec.push(&d.data);
+                        }
+                    }
+                    _ => {}
+                },
                 Event::Connected => {
                     p.connected = true;
                     p.lost_since = None;

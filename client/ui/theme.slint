@@ -1,37 +1,44 @@
-// Colori e font presi dal sito: sfondo bordeaux scuro, pannello grigio, testo monospazio.
+// Colori e font presi dal sito: bordeaux scuro, grigio dei pannelli, salmone, testo monospazio.
 import "../fonts/FiraMono-Regular.ttf";
 import "../fonts/FiraMono-Bold.ttf";
 
 export global T {
-    out property <color> bg: #2a0f17;
-    out property <color> panel: #222222;
+    // superfici, dalla più scura alla più chiara
+    out property <color> bg: #2a0f17;       // barra laterale (bordeaux del sito)
+    out property <color> bg-deep: #210b12;  // testata e pannello utente della barra laterale
+    out property <color> panel: #222222;    // area centrale (grigio del sito)
+    out property <color> side: #1d1d1d;     // elenco membri
+    out property <color> field: #1a1a1a;    // campi di testo
+    out property <color> hover: #ffffff10;
+    out property <color> select: #ffffff1c;
     out property <color> line: #3a3a3a;
-    out property <color> title: #d9a18f;
+    // testo
+    out property <color> title: #d9a18f;    // salmone del titolo del sito
     out property <color> text: #bdbdbd;
     out property <color> head: #e6e6e6;
-    out property <color> dim: #7d7d7d;
-    out property <color> field: #1b1b1b;
-    out property <color> hover: #2b2b2b;
+    out property <color> dim: #808080;
+    // stati
     out property <color> ok: #8fbf7f;
     out property <color> bad: #e0857a;
     out property <string> font: "Fira Mono";
 }
 
-/// Voce del menu in alto, come "info · progetti · contatti" del sito.
-export component NavItem inherits Rectangle {
-    in property <string> text;
+/// Pulsante con sola icona (barre degli strumenti, pannello utente).
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
     in property <bool> active;
+    in property <bool> danger;
+    in property <length> size: 34px;
     callback clicked;
-    background: active ? T.panel : transparent;
-    border-radius: 2px;
-    min-width: label.preferred-width + 42px;
-    height: 48px;
-    label := Text {
-        text: root.text;
-        color: root.active || touch.has-hover ? T.head : T.text;
-        font-size: 16px;
-        vertical-alignment: center;
-        horizontal-alignment: center;
+    width: root.size;
+    height: root.size;
+    border-radius: 6px;
+    background: touch.pressed ? T.select : touch.has-hover ? T.hover : transparent;
+    Image {
+        source: root.icon;
+        width: root.size * 0.56;
+        height: root.size * 0.56;
+        colorize: root.danger ? T.bad : root.active ? T.title : touch.has-hover ? T.head : T.text;
     }
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -39,83 +46,103 @@ export component NavItem inherits Rectangle {
     }
 }
 
-/// Titolo di sezione in grassetto con la riga sotto ("Info", "Progetti" sul sito).
-export component Heading inherits VerticalLayout {
-    in property <string> text;
-    in property <length> size: 22px;
-    vertical-stretch: 0;
-    spacing: 12px;
-    padding-bottom: 10px;
-    Text {
-        text: root.text;
-        color: T.head;
-        font-weight: 700;
-        font-size: root.size;
-        overflow: elide;
-    }
-    Rectangle { height: 1px; background: T.line; }
+/// Etichetta di sezione piccola e maiuscola ("CANALI", "VOCE", "ONLINE — 2").
+export component SectionLabel inherits Text {
+    color: T.dim;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 1px;
 }
 
-/// Riga di elenco puntato, cliccabile.
-export component Bullet inherits Rectangle {
+/// Riga della barra laterale: canale di testo o vocale.
+export component NavRow inherits Rectangle {
+    in property <image> icon;
     in property <string> text;
-    in property <string> extra;
+    in property <string> badge;
     in property <bool> active;
-    in property <bool> clickable: true;
-    in property <color> text-color: T.text;
-    in property <length> indent: 0px;
+    in property <bool> enabled: true;
+    in property <bool> strong;
     callback clicked;
-    height: 30px;
-    background: touch.has-hover && root.clickable ? T.hover : transparent;
+    height: 32px;
+    border-radius: 4px;
+    background: root.active ? T.select : touch.has-hover && root.enabled ? T.hover : transparent;
     HorizontalLayout {
-        padding-left: 10px + root.indent;
-        padding-right: 6px;
-        spacing: 10px;
-        Text {
-            text: "•";
-            color: root.active ? T.title : T.text;
-            vertical-alignment: center;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        Image {
+            source: root.icon;
+            width: 16px;
+            colorize: root.active ? T.title : T.dim;
         }
         Text {
             text: root.text;
-            color: root.active ? T.title : root.text-color;
-            font-weight: root.active ? 700 : 400;
+            color: root.active || root.strong || touch.has-hover ? T.head : T.text;
+            font-weight: root.active || root.strong ? 700 : 400;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
-        Text {
-            text: root.extra;
-            color: T.dim;
-            font-size: 13px;
-            vertical-alignment: center;
+        if root.badge != "": Rectangle {
+            width: badge-text.preferred-width + 12px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 9px;
+            background: T.title;
+            badge-text := Text {
+                text: root.badge;
+                color: T.bg;
+                font-size: 11px;
+                font-weight: 700;
+            }
         }
     }
     touch := TouchArea {
-        enabled: root.clickable;
-        mouse-cursor: root.clickable ? pointer : default;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
 
-/// Pulsante sobrio: testo tra parentesi quadre, bordo sottile.
+/// Iniziale del nome in un quadratino colorato (al posto dell'immagine del profilo).
+export component Avatar inherits Rectangle {
+    in property <string> letter;
+    in property <color> tint: T.title;
+    in property <length> size: 32px;
+    in property <bool> speaking;
+    width: root.size;
+    height: root.size;
+    border-radius: 6px;
+    background: root.tint.with-alpha(0.2);
+    border-width: root.speaking ? 2px : 0px;
+    border-color: T.ok;
+    Text {
+        text: root.letter;
+        color: root.tint;
+        font-weight: 700;
+        font-size: root.size * 0.5;
+    }
+}
+
+/// Pulsante con testo.
 export component Btn inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
-    in property <bool> on;
     in property <bool> enabled: true;
     callback clicked;
     height: 36px;
-    min-width: label.preferred-width + 28px;
-    border-width: 1px;
-    border-color: root.primary || root.on ? T.title : T.line;
-    background: !root.enabled ? transparent : touch.pressed ? #333 : touch.has-hover ? T.hover : transparent;
+    min-width: label.preferred-width + 30px;
+    border-radius: 4px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: T.line;
+    background: !root.enabled ? T.line
+        : root.primary ? (touch.pressed ? T.title.darker(0.25) : touch.has-hover ? T.title.brighter(0.08) : T.title)
+        : (touch.pressed ? T.select : touch.has-hover ? T.hover : transparent);
     label := Text {
         text: root.text;
-        color: !root.enabled ? T.dim : root.primary || root.on ? T.title : T.text;
+        color: root.primary ? T.bg : T.head;
+        font-weight: root.primary ? 700 : 400;
         font-size: 14px;
-        vertical-alignment: center;
-        horizontal-alignment: center;
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -124,25 +151,48 @@ export component Btn inherits Rectangle {
     }
 }
 
+/// Interruttore acceso/spento.
+export component Toggle inherits Rectangle {
+    in property <bool> on;
+    callback toggled;
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.on ? T.title : T.line;
+    Rectangle {
+        x: root.on ? parent.width - self.width - 3px : 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.on ? T.bg : T.text;
+        animate x { duration: 120ms; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
 /// Link piccolo dentro i messaggi ("modifica", "elimina").
 export component Link inherits Text {
     callback clicked;
     out property <bool> hovered: touch.has-hover;
     color: touch.has-hover ? T.title : T.dim;
-    font-size: 13px;
+    font-size: 12px;
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
 
-/// Campo di testo con il bordo grigio del sito.
+/// Campo di testo.
 export component Field inherits Rectangle {
     in property <string> placeholder;
     in property <bool> password;
     in-out property <string> text <=> input.text;
     callback accepted;
     height: 40px;
+    border-radius: 4px;
     background: T.field;
     border-width: 1px;
     border-color: input.has-focus ? T.title : T.line;

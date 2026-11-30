@@ -5,6 +5,7 @@ mod api;
 mod audio;
 mod config;
 mod net;
+mod video;
 mod voice;
 
 use net::Cmd;
@@ -21,6 +22,10 @@ fn main() -> Result<(), slint::PlatformError> {
         .expect("impossibile avviare il runtime");
 
     let ui = AppWindow::new()?;
+    video::init(&ui);
+    ui.show()?;
+    ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0));
+    ui.on_tile_clicked(|key| video::clicked(&key));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     rt.spawn(net::run(ui.as_weak(), rx));
     wire(&ui, tx);
@@ -63,4 +68,6 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_cycle_input, |d| Cmd::CycleInput(d));
     on!(on_cycle_output, |d| Cmd::CycleOutput(d));
     on!(on_create_invite, | | Cmd::CreateInvite);
+    on!(on_watch, |id, on| Cmd::Watch(id as i64, on));
+
 }
