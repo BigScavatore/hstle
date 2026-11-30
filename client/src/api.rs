@@ -32,7 +32,12 @@ fn error_of(status: u16, body: &str) -> String {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-        .unwrap_or_else(|| format!("il server ha risposto {status}"))
+        .unwrap_or_else(|| match status {
+            404 => "A questo indirizzo non c'è un server Hstle. Apri Hstle nel browser e copia \
+                    l'indirizzo dalla barra (con l'eventuale /percorso o :porta)."
+                .to_string(),
+            _ => format!("il server ha risposto {status}"),
+        })
 }
 
 /// Accesso (`invite` = None) o registrazione.
