@@ -28,6 +28,11 @@ pub struct Shared {
     /// Livello del proprio microfono (f32 in bit), per l'indicatore "sta parlando".
     my_level: AtomicU32,
     pub mixer: Mutex<Mixer>,
+    /// Richieste di fotogramma completo per la nostra webcam e il nostro schermo.
+    pub key_cam: AtomicBool,
+    pub key_screen: AtomicBool,
+    /// Quante persone stanno guardando il nostro schermo.
+    pub screen_watchers: AtomicU32,
 }
 
 impl Shared {
@@ -38,6 +43,9 @@ impl Shared {
             noise: AtomicBool::new(noise),
             my_level: AtomicU32::new(0),
             mixer: Mutex::new(Mixer::default()),
+            key_cam: AtomicBool::new(true),
+            key_screen: AtomicBool::new(true),
+            screen_watchers: AtomicU32::new(0),
         })
     }
 

@@ -6,15 +6,17 @@
 //!   schermo, audio dello schermo;
 //! - i messaggi di segnalazione sono `{sdp, session}`, `{candidate}` e `{watch}`.
 //!
-//! Il client nativo manda solo la voce; riceve voce, webcam, schermo e audio dello
-//! schermo. Il video è solo H.264 baseline (quello che i browser codificano di default).
+//! Manda voce, webcam e schermo (lo schermo solo a chi lo guarda); riceve voce, webcam,
+//! schermo e audio dello schermo. Il video è solo H.264 baseline.
 
 use crate::audio::{self, Shared};
+use crate::media::VideoOut;
 use crate::video::{self, FrameSink};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::Ordering;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
@@ -37,6 +39,8 @@ pub enum VEvent {
 
 pub struct Session {
     cmd: UnboundedSender<VCmd>,
+    /// Fotogrammi codificati di webcam e schermo da mandare.
+    pub video_tx: UnboundedSender<VideoOut>,
     task: tokio::task::JoinHandle<()>,
     _audio: audio::Audio,
     pub has_mic: bool,
@@ -75,6 +79,7 @@ pub async fn start(
     sock.set_nonblocking(true).map_err(|e| e.to_string())?;
     let sock = tokio::net::UdpSocket::from_std(sock).map_err(|e| e.to_string())?;
     let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (video_tx, video_rx) = unbounded_channel::<VideoOut>();
     let mut engine = Engine {
         sock,
         host,
@@ -86,9 +91,10 @@ pub async fn start(
         early_ice: HashMap::new(),
         rtp_time: 0,
     };
-    let task = tokio::spawn(async move { engine.run(cmd_rx, pkt_rx).await });
+    let task = tokio::spawn(async move { engine.run(cmd_rx, pkt_rx, video_rx).await });
     Ok(Session {
         cmd: cmd_tx,
+        video_tx,
         task,
         _audio: audio,
         has_mic,
@@ -182,6 +188,8 @@ struct Peer {
     lanes: Vec<Mid>,
     mic: Option<Mid>,
     pt: Option<Pt>,
+    /// Questa persona sta guardando il nostro schermo (ha mandato `{watch: true}`).
+    watched_by: bool,
     ice_queue: Vec<Candidate>,
     connected: bool,
     created: Instant,
@@ -242,6 +250,7 @@ impl Engine {
             lanes: Vec::new(),
             mic: None,
             pt: None,
+            watched_by: false,
             ice_queue: Vec::new(),
             connected: false,
             created: Instant::now(),
@@ -259,14 +268,48 @@ impl Engine {
         let _ = self.events.send(VEvent::Signal { to, data });
     }
 
+    fn count_watchers(&self) {
+        let n = self.peers.values().filter(|p| p.watched_by).count() as u32;
+        self.shared.screen_watchers.store(n, Relaxed);
+    }
+
+    /// Manda un fotogramma della webcam a tutti, o dello schermo a chi lo guarda.
+    fn send_video(&mut self, v: VideoOut) {
+        let data: Arc<[u8]> = v.data.into();
+        let now = Instant::now();
+        let time = MediaTime::new(v.ts, Frequency::NINETY_KHZ);
+        let lane = if v.screen { 2 } else { 1 };
+        for (id, p) in self.peers.iter_mut() {
+            if !p.connected || (v.screen && !p.watched_by) {
+                continue;
+            }
+            let Some(mid) = p.lanes.get(lane).copied() else { continue };
+            let Some(w) = p.rtc.writer(mid) else { continue };
+            let Some(pt) = w
+                .payload_params()
+                .find(|pp| pp.spec().codec == Codec::H264)
+                .map(|pp| pp.pt())
+            else {
+                continue;
+            };
+            if let Err(e) = w.write(pt, now, time, data.clone()) {
+                eprintln!("invio video: {e}");
+            }
+            p.timeout = drain(&self.sock, &self.shared, *id, p);
+        }
+    }
+
     fn remove(&mut self, id: i64) {
         if let Some(mut p) = self.peers.remove(&id) {
             p.rtc.disconnect();
             let _ = drain(&self.sock, &self.shared, id, &mut p);
         }
-        let mut mixer = self.shared.mixer();
-        mixer.remove(id);
-        mixer.remove(id + audio::SCREEN_AUDIO);
+        {
+            let mut mixer = self.shared.mixer();
+            mixer.remove(id);
+            mixer.remove(id + audio::SCREEN_AUDIO);
+        }
+        self.count_watchers();
     }
 
     /// Siamo noi a proporre la connessione: quattro corsie come il browser; mandiamo solo la voce.
@@ -275,8 +318,8 @@ impl Engine {
         let mut rtc = self.new_rtc();
         let mut api = rtc.sdp_api();
         let mic = api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
-        let cam = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let scr = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let cam = api.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+        let scr = api.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
         let sa = api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
         let Some((offer, pending)) = api.apply() else { return };
         let session = random_session();
@@ -294,8 +337,16 @@ impl Engine {
     }
 
     fn on_signal(&mut self, from: i64, data: Value) {
-        if data.get("watch").is_some() {
-            return; // qualcuno vuole guardare il nostro schermo: non lo condividiamo (ancora)
+        if let Some(on) = data.get("watch").and_then(|w| w.as_bool()) {
+            // qualcuno inizia (o smette) a guardare il nostro schermo
+            if let Some(p) = self.peers.get_mut(&from) {
+                p.watched_by = on;
+                if on {
+                    self.shared.key_screen.store(true, Relaxed);
+                }
+            }
+            self.count_watchers();
+            return;
         }
         let session = data.get("session").and_then(|s| s.as_str()).unwrap_or("").to_string();
         if let Some(sdp) = data.get("sdp") {
@@ -394,7 +445,12 @@ impl Engine {
         }
     }
 
-    async fn run(&mut self, mut cmds: UnboundedReceiver<VCmd>, mut pkts: UnboundedReceiver<Vec<u8>>) {
+    async fn run(
+        &mut self,
+        mut cmds: UnboundedReceiver<VCmd>,
+        mut pkts: UnboundedReceiver<Vec<u8>>,
+        mut videos: UnboundedReceiver<VideoOut>,
+    ) {
         let mut buf = vec![0u8; 2000];
         let mut audio_open = true;
         let mut last_check = Instant::now();
@@ -417,6 +473,7 @@ impl Engine {
                     Some(pkt) => self.send_audio(pkt),
                     None => audio_open = false,
                 },
+                Some(v) = videos.recv() => self.send_video(v),
                 r = self.sock.recv_from(&mut buf) => {
                     let Ok((n, source)) = r else { continue };
                     let Ok(contents) = buf[..n].try_into() else { continue };
@@ -547,7 +604,14 @@ fn drain(sock: &tokio::net::UdpSocket, shared: &Shared, id: i64, p: &mut Peer) -
                 Event::Connected => {
                     p.connected = true;
                     p.lost_since = None;
+                    // chi si è appena collegato ha bisogno di un fotogramma completo
+                    shared.key_cam.store(true, Relaxed);
                 }
+                Event::KeyframeRequest(r) => match p.lanes.iter().position(|m| *m == r.mid) {
+                    Some(1) => shared.key_cam.store(true, Relaxed),
+                    Some(2) => shared.key_screen.store(true, Relaxed),
+                    _ => {}
+                },
                 Event::IceConnectionStateChange(s) => match s {
                     IceConnectionState::Disconnected => {
                         p.lost_since.get_or_insert_with(Instant::now);

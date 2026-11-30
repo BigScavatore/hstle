@@ -104,9 +104,19 @@ export component NavRow inherits Rectangle {
     }
 }
 
-/// Iniziale del nome in un quadratino colorato (al posto dell'immagine del profilo).
+/// Immagini del profilo, dalla cache in Rust. `version` cresce quando ne arriva una nuova.
+export global Avatars {
+    in property <int> version;
+    pure callback image(int, int) -> image;
+    pure callback has(int, int) -> bool;
+}
+
+/// Immagine del profilo, o l'iniziale del nome in un quadratino colorato.
 export component Avatar inherits Rectangle {
     in property <string> letter;
+    in property <int> uid: -1;
+    property <bool> has-image: root.uid >= 0 && Avatars.has(root.uid, Avatars.version);
+    property <image> image: Avatars.image(root.uid, Avatars.version);
     in property <color> tint: T.title;
     in property <length> size: 32px;
     in property <bool> speaking;
@@ -116,11 +126,27 @@ export component Avatar inherits Rectangle {
     background: root.tint.with-alpha(0.2);
     border-width: root.speaking ? 2px : 0px;
     border-color: T.ok;
-    Text {
+    if !root.has-image: Text {
         text: root.letter;
         color: root.tint;
         font-weight: 700;
         font-size: root.size * 0.5;
+    }
+    if root.has-image: Rectangle {
+        border-radius: parent.border-radius;
+        clip: true;
+        Image {
+            source: root.image;
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+        }
+    }
+    // il bordo "sta parlando" sopra l'immagine
+    if root.speaking: Rectangle {
+        border-radius: parent.border-radius;
+        border-width: 2px;
+        border-color: T.ok;
     }
 }
 
