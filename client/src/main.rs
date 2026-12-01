@@ -75,6 +75,7 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_menu_opened, |id| Cmd::MenuOpened(id as i64));
     on!(on_toggle_sounds, | | Cmd::ToggleSounds);
     on!(on_toggle_share_audio, | | Cmd::ToggleShareAudio);
+    on!(on_set_share_mode, |i| Cmd::SetShareMode(i));
     {
         // Lo zoom si applica qui, sul thread dell'interfaccia; al task di rete va solo da salvare.
         let s = send.clone();

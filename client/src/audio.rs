@@ -15,10 +15,17 @@ pub const RATE: u32 = 48_000;
 pub const SCREEN_AUDIO: i64 = 1 << 40;
 /// 20 ms a 48 kHz: un pacchetto Opus.
 pub const FRAME: usize = 960;
-/// Sotto questa soglia si aspetta prima di riprodurre (assorbe il jitter di rete).
-const PREBUFFER: usize = FRAME * 3;
-/// Oltre questa soglia si butta il vecchio: meglio perdere un pezzo che accumulare ritardo.
-const MAX_BUFFER: usize = RATE as usize / 4;
+/// Buffer contro il jitter di rete: si parte da 60 ms e si adatta tra 40 e 200 ms.
+const TARGET_START: usize = FRAME * 3;
+const TARGET_MIN: usize = FRAME * 2;
+const TARGET_MAX: usize = FRAME * 10;
+/// Oltre questa soglia si butta il vecchio (solo in casi estremi: di norma basta l'accelerazione).
+const MAX_BUFFER: usize = RATE as usize;
+/// Se il buffer supera l'obiettivo di tanto, si salta un campione ogni tanti: recupera il
+/// ritardo (orologi delle schede audio diversi, raffiche di pacchetti) senza buchi udibili.
+const SKIP_EVERY: usize = 40;
+/// Pezzi da 10 ms senza buchi dopo i quali il buffer prova a ridursi un po' (circa 8 s).
+const STABLE_CHUNKS: u32 = 800;
 
 /// Stato condiviso tra interfaccia, rete e thread audio.
 pub struct Shared {
@@ -58,11 +65,44 @@ impl Shared {
     }
 }
 
-#[derive(Default)]
 struct PeerBuf {
     buf: VecDeque<f32>,
     buffering: bool,
     level: f32,
+    /// Quanto audio tenere da parte prima di suonare (campioni).
+    target: usize,
+    /// Il buffer si è svuotato: se arriva subito altro audio era jitter, non una pausa.
+    underrun_at: Option<std::time::Instant>,
+    /// Pezzi suonati senza svuotarsi.
+    stable: u32,
+    /// Contatore per saltare un campione ogni SKIP_EVERY quando si è troppo indietro.
+    skip_phase: usize,
+}
+
+impl PeerBuf {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::new(),
+            buffering: true,
+            level: 0.0,
+            target: TARGET_START,
+            underrun_at: None,
+            stable: 0,
+            skip_phase: 0,
+        }
+    }
+
+    /// Prossimo campione, o None se il buffer è vuoto.
+    fn next_sample(&mut self) -> Option<f32> {
+        if self.buf.len() > self.target + FRAME * 4 {
+            self.skip_phase += 1;
+            if self.skip_phase >= SKIP_EVERY {
+                self.skip_phase = 0;
+                self.buf.pop_front();
+            }
+        }
+        self.buf.pop_front()
+    }
 }
 
 /// Mescola le voci degli altri. Ognuno ha il suo buffer e il suo volume.
@@ -90,13 +130,16 @@ impl Mixer {
     }
 
     pub fn push(&mut self, id: i64, pcm: &[f32]) {
-        let p = self.peers.entry(id).or_insert_with(|| PeerBuf {
-            buffering: true,
-            ..Default::default()
-        });
+        let p = self.peers.entry(id).or_insert_with(PeerBuf::new);
+        // Svuotato da poco e l'audio riprende: la rete è più irregolare del previsto.
+        if let Some(t) = p.underrun_at.take() {
+            if t.elapsed() < std::time::Duration::from_millis(400) {
+                p.target = (p.target + FRAME).min(TARGET_MAX);
+            }
+        }
         p.buf.extend(pcm);
         if p.buf.len() > MAX_BUFFER {
-            let extra = p.buf.len() - PREBUFFER;
+            let extra = p.buf.len() - p.target;
             p.buf.drain(..extra);
         }
         p.level = rms(pcm);
@@ -131,19 +174,31 @@ impl Mixer {
         out.fill(0.0);
         for (id, p) in self.peers.iter_mut() {
             if p.buffering {
-                if p.buf.len() < PREBUFFER {
+                if p.buf.len() < p.target {
                     continue;
                 }
                 p.buffering = false;
             }
             let gain = self.gains.get(id).copied().unwrap_or(1.0);
+            let mut emptied = false;
             for o in out.iter_mut() {
-                match p.buf.pop_front() {
+                match p.next_sample() {
                     Some(s) => *o += s * gain,
                     None => {
-                        p.buffering = true;
+                        emptied = true;
                         break;
                     }
+                }
+            }
+            if emptied {
+                p.buffering = true;
+                p.stable = 0;
+                p.underrun_at = Some(std::time::Instant::now());
+            } else {
+                p.stable += 1;
+                if p.stable >= STABLE_CHUNKS {
+                    p.stable = 0;
+                    p.target = (p.target - FRAME / 2).max(TARGET_MIN);
                 }
             }
         }
@@ -540,6 +595,45 @@ fn encoder_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Simula 10 s: pacchetti da 20 ms che arrivano a raffiche irregolari, mixer che chiede 10 ms.
+    fn run(jitter_ms: u64, drift: f64) -> (usize, usize) {
+        let mut m = Mixer::default();
+        let tone = vec![0.5f32; FRAME];
+        let mut out = vec![0f32; FRAME / 2];
+        let (mut silent_chunks, mut t_send) = (0usize, 0f64);
+        let mut rng = 7u64;
+        for step in 0..1000u64 {
+            let now = step as f64 * 10.0; // ms
+            // il mittente produce ogni 20 ms * drift, il pacchetto arriva con un ritardo casuale
+            while t_send <= now {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let late = (rng >> 33) % (jitter_ms + 1);
+                if (t_send + late as f64) <= now + 10.0 {
+                    m.push(1, &tone);
+                    t_send += 20.0 * drift;
+                } else {
+                    break;
+                }
+            }
+            m.mix(&mut out, false);
+            if step > 50 && out[0] == 0.0 {
+                silent_chunks += 1;
+            }
+        }
+        (silent_chunks, m.peers[&1].buf.len())
+    }
+
+    #[test]
+    fn mixer_rides_out_jitter_and_drift() {
+        let (silent, _) = run(30, 1.0);
+        assert!(silent < 20, "troppi buchi con 30 ms di jitter: {silent}");
+        // mittente un po' più veloce: il buffer non deve crescere senza limite
+        let (_, left) = run(10, 0.99);
+        assert!(left < FRAME * 12, "il ritardo cresce: {left} campioni");
+    }
+
     #[test]
     #[ignore = "serve una scheda audio"]
     fn standalone_sound() {

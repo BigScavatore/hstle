@@ -2,9 +2,9 @@
 //!
 //! - **Windows**: cattura WASAPI "process loopback" di tutto l'audio del sistema *tranne*
 //!   quello di Hstle, così chi guarda sente il gioco o il video ma non le voci della chiamata.
-//! - **Linux**: il "monitor" dell'uscita predefinita (PulseAudio o PipeWire, con `parec`).
-//!   Qui il sistema non permette di escludere Hstle: le voci della chiamata finiscono nella
-//!   condivisione, quindi è spento di default.
+//! - **Linux con PipeWire**: un'uscita virtuale a cui si collega l'audio di ogni programma
+//!   tranne Hstle (come su Windows). Senza PipeWire (solo PulseAudio) si registra il monitor
+//!   delle casse, voci della chiamata comprese, ed è spento di default.
 //! - **macOS**: non ancora.
 //!
 //! L'audio diventa Opus a 48 kHz mono, 20 ms a pacchetto, e parte solo se qualcuno guarda.
@@ -20,9 +20,17 @@ pub fn supported() -> bool {
     cfg!(any(windows, target_os = "linux"))
 }
 
-/// L'audio catturato esclude le voci della chiamata?
+/// L'audio catturato esclude le voci della chiamata? (Windows sì; Linux se c'è PipeWire.)
 pub fn excludes_call() -> bool {
-    cfg!(windows)
+    #[cfg(target_os = "linux")]
+    {
+        static PW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PW.get_or_init(pw::available)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(windows)
+    }
 }
 
 /// Cattura in corso; si ferma quando viene lasciata cadere.
@@ -181,6 +189,161 @@ fn capture(
 
 // ---------------------------------------------------------------- Linux
 
+/// Con PipeWire (quasi tutte le distribuzioni recenti) si può fare come su Windows: si crea
+/// un'uscita virtuale "Hstle (audio condiviso)" e ci si collega l'audio di ogni programma
+/// tranne Hstle, *in più* alle casse (chi condivide continua a sentire tutto). Si registra
+/// quell'uscita. Senza PipeWire si ripiega sul monitor delle casse, voci comprese.
+#[cfg(target_os = "linux")]
+mod pw {
+    use serde_json::Value;
+    use std::collections::{HashMap, HashSet};
+    use std::process::{Command, Stdio};
+
+    pub const SINK: &str = "hstle-share";
+
+    pub struct Share {
+        module: String,
+    }
+
+    fn run(cmd: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(cmd).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// PipeWire con pactl, pw-link e pw-dump.
+    pub fn available() -> bool {
+        run("pactl", &["info"]).is_some_and(|i| i.contains("PipeWire"))
+            && run("pw-link", &["--version"]).is_some()
+            && run("pw-dump", &["--version"]).is_some()
+    }
+
+    impl Share {
+        /// Crea l'uscita virtuale. Fallisce se non c'è PipeWire (o mancano pw-link / pactl).
+        pub fn start() -> Result<Share, String> {
+            if !available() {
+                return Err("serve PipeWire con pactl, pw-link e pw-dump".into());
+            }
+            // un'uscita rimasta da una sessione chiusa male
+            if let Some(list) = run("pactl", &["list", "short", "modules"]) {
+                for line in list.lines().filter(|l| l.contains(&format!("sink_name={SINK}"))) {
+                    if let Some(id) = line.split_whitespace().next() {
+                        let _ = run("pactl", &["unload-module", id]);
+                    }
+                }
+            }
+            let module = run(
+                "pactl",
+                &[
+                    "load-module",
+                    "module-null-sink",
+                    &format!("sink_name={SINK}"),
+                    "sink_properties=device.description=\"Hstle (audio condiviso)\"",
+                ],
+            )
+            .ok_or("impossibile creare l'uscita virtuale")?
+            .trim()
+            .to_string();
+            let share = Share { module };
+            share.relink();
+            Ok(share)
+        }
+
+        /// Collega all'uscita virtuale i programmi che suonano (quelli nuovi compresi).
+        pub fn relink(&self) {
+            let Some(dump) = run("pw-dump", &[]) else { return };
+            for (out, inp) in missing_links(&dump, std::process::id()) {
+                let _ = run("pw-link", &[&out.to_string(), &inp.to_string()]);
+            }
+        }
+    }
+
+    impl Drop for Share {
+        fn drop(&mut self) {
+            let _ = run("pactl", &["unload-module", &self.module]);
+        }
+    }
+
+    fn num(v: Option<&Value>) -> Option<u64> {
+        match v? {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Dall'elenco degli oggetti di PipeWire: i collegamenti (porta d'uscita, porta d'ingresso)
+    /// che mancano tra i programmi che suonano (tranne `own_pid`) e l'uscita virtuale.
+    pub fn missing_links(dump: &str, own_pid: u32) -> Vec<(u64, u64)> {
+        let Ok(Value::Array(objs)) = serde_json::from_str::<Value>(dump) else { return Vec::new() };
+        // Il processo di uno stream sta sul nodo (client Pulse) o sul suo client (ALSA, PipeWire).
+        let pid_of = |props: &Value| num(props.get("application.process.id")).or_else(|| num(props.get("pipewire.sec.pid")));
+        let mut client_pid: HashMap<u64, u64> = HashMap::new();
+        for o in objs.iter().filter(|o| o["type"] == "PipeWire:Interface:Client") {
+            if let (Some(id), Some(pid)) = (num(o.get("id")), pid_of(&o["info"]["props"])) {
+                client_pid.insert(id, pid);
+            }
+        }
+        let mut sink = None;
+        let mut sources: HashSet<u64> = HashSet::new();
+        for o in &objs {
+            if o["type"] != "PipeWire:Interface:Node" {
+                continue;
+            }
+            let props = &o["info"]["props"];
+            let id = num(o.get("id"));
+            if props["node.name"] == SINK {
+                sink = id;
+            } else if props["media.class"] == "Stream/Output/Audio" {
+                let pid = pid_of(props).or_else(|| num(props.get("client.id")).and_then(|c| client_pid.get(&c).copied()));
+                if pid != Some(own_pid as u64) {
+                    sources.extend(id);
+                }
+            }
+        }
+        let Some(sink) = sink else { return Vec::new() };
+        // porte d'ingresso dell'uscita virtuale per canale, e porte d'uscita dei programmi
+        let mut sink_ports: HashMap<String, u64> = HashMap::new();
+        let mut out_ports: Vec<(u64, String)> = Vec::new();
+        let mut links: HashSet<(u64, u64)> = HashSet::new();
+        for o in &objs {
+            let info = &o["info"];
+            match o["type"].as_str() {
+                Some("PipeWire:Interface:Port") => {
+                    let props = &info["props"];
+                    let (Some(id), Some(node)) = (num(o.get("id")), num(props.get("node.id"))) else { continue };
+                    let ch = props["audio.channel"].as_str().unwrap_or("MONO").to_string();
+                    let dir = info["direction"].as_str().unwrap_or("");
+                    if node == sink && dir == "input" {
+                        sink_ports.insert(ch, id);
+                    } else if sources.contains(&node) && dir == "output" && props["port.monitor"] != true {
+                        out_ports.push((id, ch));
+                    }
+                }
+                Some("PipeWire:Interface:Link") => {
+                    if let (Some(a), Some(b)) = (num(info.get("output-port-id")), num(info.get("input-port-id"))) {
+                        links.insert((a, b));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut want = Vec::new();
+        for (port, ch) in out_ports {
+            let targets: Vec<u64> = match sink_ports.get(&ch) {
+                Some(p) => vec![*p],
+                // mono (o canali strani): a sinistra e a destra
+                None => ["FL", "FR"].iter().filter_map(|c| sink_ports.get(*c).copied()).collect(),
+            };
+            for t in targets {
+                if !links.contains(&(port, t)) {
+                    want.push((port, t));
+                }
+            }
+        }
+        want
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn capture(
     stop: &AtomicBool,
@@ -190,9 +353,20 @@ fn capture(
     use std::io::Read;
     use std::process::{Command, Stdio};
 
+    let share = match pw::Share::start() {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("audio del computer senza esclusioni: {e}");
+            None
+        }
+    };
+    let device = match &share {
+        Some(_) => format!("--device={}.monitor", pw::SINK),
+        None => "--device=@DEFAULT_MONITOR@".to_string(),
+    };
     let mut child = Command::new("parec")
         .args([
-            "--device=@DEFAULT_MONITOR@",
+            device.as_str(),
             "--raw",
             "--format=float32le",
             "--rate=48000",
@@ -206,6 +380,25 @@ fn capture(
         .map_err(|_| "per l'audio del computer serve parec (pacchetto pulseaudio-utils)".to_string())?;
     let mut out = child.stdout.take().ok_or("parec non risponde")?;
     let _ = ready.send(Ok(()));
+    // I programmi che iniziano a suonare dopo vanno collegati: si ricontrolla ogni secondo,
+    // su un thread a parte (pw-dump ci mette qualche millisecondo).
+    let relinker = share.map(|share| {
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let f = flag.clone();
+        let t = std::thread::spawn(move || {
+            while !f.load(Ordering::Relaxed) {
+                for _ in 0..10 {
+                    if f.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                share.relink();
+            }
+            drop(share);
+        });
+        (flag, t)
+    });
     // Il monitor manda audio di continuo (anche silenzio): la lettura non resta ferma a lungo.
     let mut buf = vec![0u8; 960 * 4];
     let mut pcm: Vec<f32> = Vec::with_capacity(960);
@@ -224,6 +417,10 @@ fn capture(
     }
     let _ = child.kill();
     let _ = child.wait();
+    if let Some((flag, t)) = relinker {
+        flag.store(true, Ordering::Relaxed);
+        let _ = t.join();
+    }
     Ok(())
 }
 
@@ -234,4 +431,49 @@ fn capture(
     _push: &mut dyn FnMut(&[f32]),
 ) -> Result<(), String> {
     Err("su questo sistema l'audio del computer non si può ancora condividere".into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Serve PipeWire acceso: `cargo test pipewire_excludes_own_audio -- --ignored`.
+    #[test]
+    #[ignore = "serve PipeWire"]
+    fn pipewire_excludes_own_audio() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let levels: Arc<Mutex<Vec<(Instant, f32)>>> = Default::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (st, lv) = (stop.clone(), levels.clone());
+        let t = std::thread::spawn(move || {
+            let mut push = |pcm: &[f32]| lv.lock().unwrap().push((Instant::now(), crate::audio::rms(pcm)));
+            capture(&st, &ready_tx, &mut push).unwrap();
+        });
+        ready_rx.recv().unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        // 1) suona Hstle stesso: non deve finire nella condivisione
+        let tone: Vec<f32> = (0..RATE as usize * 2).map(|i| (i as f32 * 0.06).sin() * 0.5).collect();
+        let t_own = Instant::now();
+        crate::audio::play_standalone(tone, String::new());
+        std::thread::sleep(Duration::from_millis(2300));
+        // 2) suona un altro programma: deve esserci
+        let t_other = Instant::now();
+        let mut other = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "quiet", "-re", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-f", "pulse", "default"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(3000));
+        let _ = other.wait();
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        let lv = levels.lock().unwrap();
+        let max_in = |a: Instant, b: Instant| lv.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, l)| *l).fold(0f32, f32::max);
+        let own = max_in(t_own + Duration::from_millis(300), t_own + Duration::from_millis(1800));
+        let other = max_in(t_other + Duration::from_millis(1500), t_other + Duration::from_millis(2800));
+        eprintln!("livello con l'audio di Hstle: {own:.3}, con un altro programma: {other:.3}");
+        assert!(own < 0.01, "l'audio di Hstle è finito nella condivisione");
+        assert!(other > 0.05, "l'audio degli altri programmi non arriva");
+    }
 }

@@ -27,6 +27,8 @@ pub struct Config {
     pub share_audio: Option<bool>,
     /// Suoni di entrata e uscita dalla chiamata.
     pub sounds: Option<bool>,
+    /// Qualità della condivisione schermo: 0 fluidità, 1 bilanciata, 2 nitidezza.
+    pub share_mode: Option<i32>,
 }
 
 impl Config {
@@ -41,6 +43,10 @@ impl Config {
     pub fn share_audio(&self) -> bool {
         // Su Linux l'audio catturato include le voci della chiamata: meglio sceglierlo apposta.
         self.share_audio.unwrap_or(crate::sysaudio::excludes_call())
+    }
+
+    pub fn share_mode(&self) -> crate::media::ShareMode {
+        crate::media::ShareMode::from_index(self.share_mode.unwrap_or(1))
     }
 
     pub fn sounds(&self) -> bool {

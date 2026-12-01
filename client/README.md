@@ -23,10 +23,19 @@ persone dal browser, dall'app Electron e da questo client.
   ha il badge `live` accanto al nome: un clic e lo guardi. Clic su un riquadro per metterlo in grande.
 - **Video in uscita**: la tua webcam e la condivisione di uno schermo o di una finestra (pulsanti nel
   pannello della chiamata). Lo schermo arriva solo a chi preme "guarda", come nel client web.
-- **Audio del computer nella condivisione** (interruttore nella scelta dello schermo). Su Windows
-  (10 versione 2004 o più recente) si cattura tutto l'audio tranne quello di Hstle, quindi chi guarda
-  non risente le voci della chiamata. Su Linux si usa il monitor dell'uscita (`parec`, pacchetto
-  `pulseaudio-utils`) e le voci della chiamata finiscono dentro: per questo è spento di default.
+- **Qualità della condivisione**, da scegliere prima di condividere: *Fluidità* (720p fino a 60 fps,
+  per i giochi), *Bilanciata* (1080p 30 fps) o *Nitidezza* (fino a 1440p, 15 fps, per il testo).
+  Fino a 6 Mbit/s per chi guarda (14 in tutto, divisi tra gli spettatori). Su Windows gli schermi
+  interi si catturano con DXGI, molto più leggero degli screenshot.
+- **Audio del computer nella condivisione** (interruttore nella scelta dello schermo): tutto l'audio
+  tranne quello di Hstle, quindi chi guarda non risente le voci della chiamata.
+  Su Windows serve la 10 versione 2004 o più recente. Su Linux serve PipeWire (`pactl`, `pw-link`,
+  `pw-dump` e `parec`: pacchetti `pipewire-bin` e `pulseaudio-utils`); durante la condivisione
+  compare un'uscita "Hstle (audio condiviso)" a cui Hstle collega gli altri programmi, che
+  continuano a suonare anche sulle tue casse. Con il solo PulseAudio si registra tutto quello che
+  esce dalle casse, voci comprese, e l'interruttore parte spento.
+- **Voce senza scatti**: i pacchetti persi in rete si ricostruiscono (FEC e PLC di Opus) e il buffer
+  si adatta alla rete (40–200 ms) e recupera da solo il ritardo, senza salti.
 - **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
 **Non ancora** (le prossime fasi): audio del computer su macOS, messaggi privati, allegati (si vede
@@ -89,4 +98,11 @@ Il font è [Fira Mono](https://github.com/mozilla/Fira) (licenza SIL OFL, in `fo
 
 `cargo test` avvia, tra l'altro, due motori voce nello stesso processo e controlla che si sentano a
 vicenda (voce e audio dello schermo), sia collegati direttamente sia passando solo da un server TURN
-locale.
+locale; controlla anche la ricostruzione dei pacchetti persi e il buffer audio con jitter e deriva.
+
+Prove che servono hardware o servizi, da lanciare a mano con `-- --ignored`: `pipeline_times`
+(tempi di codifica dello schermo, meglio con `--release`), `pipewire_excludes_own_audio` (su Linux
+con PipeWire), `standalone_sound`.
+
+Con `HSTLE_DEBUG=1` il client scrive ogni 5 secondi risoluzione e fotogrammi al secondo dei video
+che riceve.

@@ -8,7 +8,7 @@
 use crate::audio::Shared;
 use crate::video::FrameSink;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode, UsageType};
-use openh264::formats::{RgbSliceU8, YUVBuffer};
+use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use openh264::OpenH264API;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,10 +128,61 @@ pub fn start_camera(
     }
 }
 
+/// Qualità della condivisione schermo: si sceglie prima di condividere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareMode {
+    /// Giochi e video: 720p fino a 60 fotogrammi al secondo.
+    Fluid,
+    /// Un po' di tutto: 1080p a 30 fotogrammi al secondo.
+    Balanced,
+    /// Testo e programmi: fino a 1440p, 15 fotogrammi al secondo.
+    Sharp,
+}
+
+struct ModeParams {
+    max_w: u32,
+    max_h: u32,
+    fps: u32,
+    /// Banda massima per ogni persona che guarda.
+    max_bps: u32,
+    usage: UsageType,
+}
+
+impl ShareMode {
+    pub fn from_index(i: i32) -> Self {
+        match i {
+            0 => Self::Fluid,
+            2 => Self::Sharp,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        match self {
+            Self::Fluid => 0,
+            Self::Balanced => 1,
+            Self::Sharp => 2,
+        }
+    }
+
+    fn params(self) -> ModeParams {
+        match self {
+            Self::Fluid => ModeParams { max_w: 1280, max_h: 720, fps: 60, max_bps: 6_000_000, usage: UsageType::CameraVideoRealTime },
+            Self::Balanced => ModeParams { max_w: 1920, max_h: 1080, fps: 30, max_bps: 6_000_000, usage: UsageType::CameraVideoRealTime },
+            Self::Sharp => ModeParams { max_w: 2560, max_h: 1440, fps: 15, max_bps: 6_000_000, usage: UsageType::ScreenContentRealTime },
+        }
+    }
+}
+
+/// Banda totale per lo schermo, divisa tra chi guarda (ognuno riceve una sua copia).
+const SCREEN_BUDGET: u32 = 14_000_000;
+const SCREEN_MIN: u32 = 1_500_000;
+
 /// Avvia la condivisione di uno schermo o di una finestra.
 pub fn start_screen(
     me: i64,
     target: Target,
+    mode: ShareMode,
     shared: Arc<Shared>,
     out: UnboundedSender<VideoOut>,
     preview: FrameSink,
@@ -149,19 +200,14 @@ pub fn start_screen(
     };
     let thread = std::thread::Builder::new()
         .name("hstle-screen".into())
-        .spawn(move || screen_loop(ctx, target))
+        .spawn(move || screen_loop(ctx, target, mode))
         .map_err(|e| e.to_string())?;
     Ok(Capture { stop, thread: Some(thread) })
 }
 
 fn grab(target: &Target) -> Result<image::RgbaImage, String> {
     let img = match target {
-        Target::Monitor(id) => xcap::Monitor::all()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|m| m.id().ok() == Some(*id))
-            .ok_or("schermo non trovato")?
-            .capture_image(),
+        Target::Monitor(id) => find_monitor(*id)?.capture_image(),
         Target::Window(id) => xcap::Window::all()
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -173,59 +219,118 @@ fn grab(target: &Target) -> Result<image::RgbaImage, String> {
     Ok(img)
 }
 
+fn find_monitor(id: u32) -> Result<xcap::Monitor, String> {
+    xcap::Monitor::all()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| m.id().ok() == Some(id))
+        .ok_or_else(|| "schermo non trovato".to_string())
+}
+
+/// Ridimensiona immagini RGBA con SIMD (dieci volte più veloce di `image`).
+struct Scaler {
+    resizer: fr::Resizer,
+    opts: fr::ResizeOptions,
+}
+
+use fast_image_resize as fr;
+
+impl Scaler {
+    fn new() -> Self {
+        Self {
+            resizer: fr::Resizer::new(),
+            opts: fr::ResizeOptions::new()
+                .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear))
+                .use_alpha(false),
+        }
+    }
+
+    /// RGBA `w`×`h` -> RGBA che sta in `max_w`×`max_h`, con lati pari (H.264 li vuole pari).
+    /// Se è già della misura giusta non copia niente.
+    fn fit<'a>(&mut self, rgba: &'a [u8], w: u32, h: u32, max_w: u32, max_h: u32, dst: &'a mut Vec<u8>) -> (&'a [u8], u32, u32) {
+        let (tw, th) = fit(w, h, max_w, max_h);
+        if (tw, th) == (w, h) {
+            return (rgba, w, h);
+        }
+        let Ok(src) = fr::images::ImageRef::new(w, h, rgba, fr::PixelType::U8x4) else {
+            return (rgba, w, h);
+        };
+        dst.resize(tw as usize * th as usize * 4, 0);
+        let Ok(mut out) = fr::images::Image::from_slice_u8(tw, th, dst.as_mut_slice(), fr::PixelType::U8x4) else {
+            return (rgba, w, h);
+        };
+        if self.resizer.resize(&src, &mut out, &self.opts).is_err() {
+            return (rgba, w, h);
+        }
+        (dst.as_slice(), tw, th)
+    }
+}
+
 /// Codifica e invio, uguali per webcam e schermo.
 struct Pipeline {
     enc: Option<Encoder>,
     bitrate: u32,
+    size: (u32, u32),
     fps: f32,
+    max_bps: u32,
     usage: UsageType,
     start: Instant,
     last_preview: Instant,
+    scaler: Scaler,
+    preview_buf: Vec<u8>,
 }
 
 impl Pipeline {
-    fn new(screen: bool, fps: f32) -> Self {
+    fn new(fps: f32, max_bps: u32, usage: UsageType) -> Self {
         Self {
             enc: None,
             bitrate: 0,
+            size: (0, 0),
             fps,
-            usage: if screen { UsageType::ScreenContentRealTime } else { UsageType::CameraVideoRealTime },
+            max_bps,
+            usage,
             start: Instant::now(),
             last_preview: Instant::now() - Duration::from_secs(1),
+            scaler: Scaler::new(),
+            preview_buf: Vec::new(),
         }
     }
 
-    /// Banda: la webcam ha un tetto fisso; lo schermo divide un budget tra chi guarda,
-    /// come il client web (ognuno riceve una sua copia).
-    fn target_bitrate(ctx: &Ctx) -> u32 {
+    /// Banda: la webcam ha un tetto fisso; lo schermo divide un budget tra chi guarda.
+    fn target_bitrate(&self, ctx: &Ctx) -> u32 {
         if !ctx.screen {
-            return 700_000;
+            return self.max_bps;
         }
         let n = ctx.shared.screen_watchers.load(Ordering::Relaxed).max(1);
-        (8_000_000 / n).clamp(1_200_000, 2_500_000)
+        (SCREEN_BUDGET / n).clamp(SCREEN_MIN, self.max_bps)
     }
 
-    /// `rgb`: pixel RGB già ridotti alla dimensione da inviare (lati pari).
-    fn push(&mut self, ctx: &Ctx, rgb: &[u8], w: u32, h: u32) {
+    /// `rgba`: pixel RGBA già della dimensione da inviare (lati pari).
+    fn push(&mut self, ctx: &Ctx, rgba: &[u8], w: u32, h: u32) {
         let send = !ctx.screen || ctx.shared.screen_watchers.load(Ordering::Relaxed) > 0;
-        let br = Self::target_bitrate(ctx);
+        let br = self.target_bitrate(ctx);
         if send {
-            if self.enc.is_none() || br != self.bitrate {
+            if self.enc.is_none() || br != self.bitrate || self.size != (w, h) {
+                // più thread solo per le immagini grandi: ogni thread è una "fetta" in più
+                let threads = if w * h > 1280 * 720 { 2 } else { 1 };
                 let cfg = EncoderConfig::new()
                     .bitrate(BitRate::from_bps(br))
                     .max_frame_rate(FrameRate::from_hz(self.fps))
                     .usage_type(self.usage)
                     .rate_control_mode(RateControlMode::Bitrate)
-                    .skip_frames(true);
+                    .num_threads(threads)
+                    // non saltare fotogrammi per stare nella banda: la fluidità conta di più
+                    .skip_frames(false);
                 self.enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).ok();
                 self.bitrate = br;
+                self.size = (w, h);
             }
             let flag = if ctx.screen { &ctx.shared.key_screen } else { &ctx.shared.key_cam };
             if let Some(enc) = self.enc.as_mut() {
                 if flag.swap(false, Ordering::Relaxed) {
                     enc.force_intra_frame();
                 }
-                let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(rgb, (w as usize, h as usize)));
+                let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(rgba, (w as usize, h as usize)));
                 if let Ok(bits) = enc.encode(&yuv) {
                     let data = bits.to_vec();
                     if !data.is_empty() {
@@ -241,14 +346,14 @@ impl Pipeline {
         // anteprima per noi, piccola e a pochi fotogrammi al secondo
         if self.last_preview.elapsed() >= Duration::from_millis(100) {
             self.last_preview = Instant::now();
-            let (pw, ph) = fit(w, h, 480, 270);
-            let small = image::imageops::thumbnail(
-                &image::RgbImage::from_raw(w, h, rgb.to_vec()).unwrap_or_default(),
-                pw,
-                ph,
-            );
-            let buf = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(small.as_raw(), pw, ph);
-            (ctx.preview)(ctx.me, ctx.screen, buf);
+            let mut buf = std::mem::take(&mut self.preview_buf);
+            let (small, pw, ph) = self.scaler.fit(rgba, w, h, 480, 270, &mut buf);
+            let mut px = SharedPixelBuffer::<Rgb8Pixel>::new(pw, ph);
+            for (d, s) in px.make_mut_bytes().chunks_exact_mut(3).zip(small.chunks_exact(4)) {
+                d.copy_from_slice(&s[..3]);
+            }
+            self.preview_buf = buf;
+            (ctx.preview)(ctx.me, ctx.screen, px);
         }
     }
 }
@@ -260,30 +365,85 @@ fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     (even(w as f64 * s), even(h as f64 * s))
 }
 
-fn to_rgb_resized(img: image::RgbaImage, max_w: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
-    let (w, h) = fit(img.width(), img.height(), max_w, max_h);
-    let img = if (w, h) != img.dimensions() {
-        image::imageops::thumbnail(&img, w, h)
-    } else {
-        img
-    };
-    let rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
-    (rgb.into_raw(), w, h)
+/// L'ultimo fotogramma catturato, in attesa del codificatore: se il codificatore è indietro,
+/// quello vecchio viene sostituito (si salta un fotogramma, non si accumula ritardo).
+#[derive(Default)]
+struct Latest {
+    frame: std::sync::Mutex<Option<(u32, u32, Vec<u8>)>>,
+    ready: std::sync::Condvar,
 }
 
-fn screen_loop(ctx: Ctx, target: Target) {
-    // Nitidezza prima della fluidità: testo leggibile, 15 fotogrammi al secondo.
-    const FPS: f32 = 15.0;
-    let mut p = Pipeline::new(true, FPS);
-    let period = Duration::from_secs_f32(1.0 / FPS);
-    let mut errors = 0;
+impl Latest {
+    fn put(&self, w: u32, h: u32, rgba: Vec<u8>) {
+        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some((w, h, rgba));
+        self.ready.notify_one();
+    }
+
+    fn take(&self, wait: Duration) -> Option<(u32, u32, Vec<u8>)> {
+        let mut g = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            g = self.ready.wait_timeout(g, wait).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+        }
+        g.take()
+    }
+}
+
+fn screen_loop(ctx: Ctx, target: Target, mode: ShareMode) {
+    let p = mode.params();
+    let latest = Arc::new(Latest::default());
+    // Cattura su un thread, codifica su questo: lavorano in parallelo.
+    let capture = {
+        let (latest, stop, target) = (latest.clone(), ctx.stop.clone(), target.clone());
+        std::thread::Builder::new()
+            .name("hstle-grab".into())
+            .spawn(move || capture_loop(&target, p.fps, &stop, &latest))
+    };
+    let mut pipe = Pipeline::new(p.fps as f32, p.max_bps, p.usage);
+    let mut scaled = Vec::new();
+    // l'ultimo fotogramma inviato, per rimandarlo a chi chiede un keyframe se lo schermo è fermo
+    let mut last: Option<(u32, u32, Vec<u8>)> = None;
     while !ctx.stop.load(Ordering::Relaxed) {
+        match latest.take(Duration::from_millis(250)) {
+            Some((w, h, rgba)) => {
+                let (img, sw, sh) = pipe.scaler.fit(&rgba, w, h, p.max_w, p.max_h, &mut scaled);
+                pipe.push(&ctx, img, sw, sh);
+                let keep = img.to_vec();
+                last = Some((sw, sh, keep));
+            }
+            None => {
+                // Con la cattura DXGI arrivano fotogrammi solo quando lo schermo cambia.
+                if ctx.shared.key_screen.load(Ordering::Relaxed) {
+                    if let Some((w, h, img)) = &last {
+                        pipe.push(&ctx, img, *w, *h);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(t) = capture {
+        let _ = t.join();
+    }
+}
+
+/// Cattura continua. Su Windows e macOS, per gli schermi interi, usa la cattura video del
+/// sistema (DXGI / ScreenCaptureKit): molto più leggera che fare uno screenshot ogni volta.
+fn capture_loop(target: &Target, fps: u32, stop: &AtomicBool, latest: &Latest) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Target::Monitor(id) = target {
+        match record_monitor(*id, fps, stop, latest) {
+            Ok(()) => return,
+            Err(e) => eprintln!("cattura video del sistema non disponibile ({e}): uso gli screenshot"),
+        }
+    }
+    let period = Duration::from_secs_f64(1.0 / fps as f64);
+    let mut errors = 0;
+    while !stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
-        match grab(&target) {
+        match grab(target) {
             Ok(img) => {
                 errors = 0;
-                let (rgb, w, h) = to_rgb_resized(img, 1920, 1080);
-                p.push(&ctx, &rgb, w, h);
+                let (w, h) = img.dimensions();
+                latest.put(w, h, img.into_raw());
             }
             Err(e) => {
                 errors += 1;
@@ -298,8 +458,40 @@ fn screen_loop(ctx: Ctx, target: Target) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn record_monitor(id: u32, fps: u32, stop: &AtomicBool, latest: &Latest) -> Result<(), String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let monitor = find_monitor(id)?;
+    let opts = xcap::VideoRecorderOptions::default().fps(fps).excludes_own_windows(false);
+    let (recorder, frames) = monitor.video_recorder_with_options(opts).map_err(|e| e.to_string())?;
+    recorder.start().map_err(|e| e.to_string())?;
+    let mut got_any = false;
+    let started = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        match frames.recv_timeout(Duration::from_millis(200)) {
+            Ok(f) => {
+                got_any = true;
+                latest.put(f.width, f.height, f.raw);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // Niente nei primi secondi: meglio gli screenshot che uno schermo nero.
+                if !got_any && started.elapsed() > Duration::from_secs(3) {
+                    let _ = recorder.stop();
+                    return Err("nessun fotogramma".into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = recorder.stop();
+                return if got_any { Ok(()) } else { Err("cattura interrotta".into()) };
+            }
+        }
+    }
+    let _ = recorder.stop();
+    Ok(())
+}
+
 fn camera_loop(ctx: Ctx, ready: std::sync::mpsc::Sender<Result<(), String>>) {
-    use nokhwa::pixel_format::RgbFormat;
+    use nokhwa::pixel_format::RgbAFormat;
     use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
 
     // Su macOS serve il permesso del sistema prima di aprire la camera.
@@ -315,7 +507,7 @@ fn camera_loop(ctx: Ctx, ready: std::sync::mpsc::Sender<Result<(), String>>) {
         }
     }
     let want = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);
-    let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(want));
+    let format = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(want));
     let mut cam = match nokhwa::Camera::new(CameraIndex::Index(0), format) {
         Ok(c) => c,
         Err(e) => {
@@ -330,7 +522,8 @@ fn camera_loop(ctx: Ctx, ready: std::sync::mpsc::Sender<Result<(), String>>) {
         return;
     }
     let _ = ready.send(Ok(()));
-    let mut p = Pipeline::new(false, 30.0);
+    let mut p = Pipeline::new(30.0, 900_000, UsageType::CameraVideoRealTime);
+    let mut scaled = Vec::new();
     while !ctx.stop.load(Ordering::Relaxed) {
         let frame = match cam.frame() {
             Ok(f) => f,
@@ -339,10 +532,63 @@ fn camera_loop(ctx: Ctx, ready: std::sync::mpsc::Sender<Result<(), String>>) {
                 continue;
             }
         };
-        let Ok(img) = frame.decode_image::<RgbFormat>() else { continue };
-        let rgba = image::DynamicImage::ImageRgb8(img).into_rgba8();
-        let (rgb, w, h) = to_rgb_resized(rgba, 1280, 720);
-        p.push(&ctx, &rgb, w, h);
+        let Ok(img) = frame.decode_image::<RgbAFormat>() else { continue };
+        let (w, h) = img.dimensions();
+        let raw = img.into_raw();
+        let (rgba, sw, sh) = p.scaler.fit(&raw, w, h, 1280, 720, &mut scaled);
+        // il codificatore vuole lati pari anche quando non si ridimensiona
+        if sw % 2 == 1 || sh % 2 == 1 {
+            continue;
+        }
+        let rgba = rgba.to_vec();
+        p.push(&ctx, &rgba, sw, sh);
     }
     let _ = cam.stop_stream();
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    fn scaler_fits_and_keeps_even_sides() {
+        let mut sc = Scaler::new();
+        let src = vec![128u8; 2560 * 1440 * 4];
+        let mut dst = Vec::new();
+        let (img, w, h) = sc.fit(&src, 2560, 1440, 1920, 1080, &mut dst);
+        assert_eq!((w, h), (1920, 1080));
+        assert_eq!(img.len(), 1920 * 1080 * 4);
+        let (_, w, h) = sc.fit(&src[..1365 * 767 * 4], 1365, 767, 1920, 1080, &mut dst);
+        assert!(w % 2 == 0 && h % 2 == 0);
+    }
+
+    #[test]
+    #[ignore = "misura i tempi"]
+    fn pipeline_times() {
+        let n = 30;
+        let img = image::RgbaImage::from_fn(2560, 1440, |x, y| image::Rgba([(x ^ y) as u8, (x / 3) as u8, (y / 5) as u8, 255]));
+        for mode in [ShareMode::Fluid, ShareMode::Balanced, ShareMode::Sharp] {
+            let p = mode.params();
+            let mut pipe = Pipeline::new(p.fps as f32, p.max_bps, p.usage);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let ctx = Ctx {
+                screen: true,
+                me: 1,
+                out: tx,
+                shared: Shared::new(false),
+                preview: Arc::new(|_, _, _| {}),
+                stop: Arc::new(AtomicBool::new(false)),
+            };
+            ctx.shared.screen_watchers.store(1, Ordering::Relaxed);
+            let mut scaled = Vec::new();
+            let t0 = Instant::now();
+            for _ in 0..n {
+                let (s, w, h) = pipe.scaler.fit(img.as_raw(), 2560, 1440, p.max_w, p.max_h, &mut scaled);
+                let s = s.to_vec();
+                pipe.push(&ctx, &s, w, h);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            eprintln!("{mode:?}: {ms:.1} ms a fotogramma da 1440p (max {:.0} fps)", 1000.0 / ms);
+        }
+    }
 }
