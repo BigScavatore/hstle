@@ -409,6 +409,9 @@ struct Peer {
     timeout: Instant,
     dec: opus::Decoder,
     dec_sa: opus::Decoder,
+    /// Tempo RTP atteso del prossimo pacchetto audio (voce, audio dello schermo).
+    next_mic: Option<u64>,
+    next_sa: Option<u64>,
     /// Decoder video di webcam e schermo (si avviano al primo pacchetto).
     cam: Option<video::Decoder>,
     screen: Option<video::Decoder>,
@@ -482,6 +485,8 @@ impl Engine {
             timeout: Instant::now(),
             dec,
             dec_sa,
+            next_mic: None,
+            next_sa: None,
             cam: None,
             screen: None,
             sink: self.sink.clone(),
@@ -830,10 +835,45 @@ fn parse_candidate(line: &str) -> Option<Candidate> {
     Candidate::from_sdp_string(line).ok()
 }
 
+/// Decodifica un pacchetto Opus riempiendo i buchi lasciati dai pacchetti persi:
+/// l'ultimo perso si ricostruisce dal pacchetto attuale (FEC, che mandano sia i browser sia
+/// noi), gli altri si inventano (PLC). Senza, ogni pacchetto perso accorcia l'audio di
+/// 20 ms, il buffer si svuota e la voce va a scatti, come se l'altro si mutasse.
+fn decode_audio<'a>(dec: &mut opus::Decoder, next: &mut Option<u64>, time: u64, data: &[u8], buf: &'a mut [f32]) -> &'a [f32] {
+    const MAX_LOST: u64 = 5;
+    let frame = audio::FRAME;
+    let mut len = 0;
+    if let Some(exp) = *next {
+        if time < exp && exp - time < audio::RATE as u64 {
+            return &buf[..0]; // duplicato o arrivato dopo il suo posto
+        }
+        let lost = time.saturating_sub(exp) / frame as u64;
+        if (1..=MAX_LOST).contains(&lost) {
+            for _ in 1..lost {
+                if let Ok(n) = dec.decode_float(&[], &mut buf[len..len + frame], false) {
+                    len += n;
+                }
+            }
+            if let Ok(n) = dec.decode_float(data, &mut buf[len..len + frame], true) {
+                len += n;
+            }
+        }
+    }
+    let room = buf.len() - len;
+    match dec.decode_float(data, &mut buf[len..len + room.min(5760)], false) {
+        Ok(n) => {
+            len += n;
+            *next = Some(time + n as u64);
+        }
+        Err(_) => *next = None,
+    }
+    &buf[..len]
+}
+
 /// Svuota le uscite di una connessione (pacchetti da spedire, eventi) e restituisce
 /// quando va richiamata. Va chiamata dopo ogni modifica, come chiede str0m.
 fn drain(net: &Net, shared: &Shared, id: i64, p: &mut Peer) -> Instant {
-    let mut pcm = [0f32; 5760];
+    let mut pcm = vec![0f32; 5760 * 6];
     loop {
         match p.rtc.poll_output() {
             Ok(Output::Timeout(t)) => return t,
@@ -849,14 +889,14 @@ fn drain(net: &Net, shared: &Shared, id: i64, p: &mut Peer) -> Instant {
                 }
                 Event::MediaData(d) => match p.lanes.iter().position(|m| *m == d.mid) {
                     Some(0) => {
-                        if let Ok(n) = p.dec.decode_float(&d.data, &mut pcm, false) {
-                            shared.mixer().push(id, &pcm[..n]);
-                        }
+                        let t = d.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
+                        let pcm = decode_audio(&mut p.dec, &mut p.next_mic, t, &d.data, &mut pcm);
+                        shared.mixer().push(id, pcm);
                     }
                     Some(3) => {
-                        if let Ok(n) = p.dec_sa.decode_float(&d.data, &mut pcm, false) {
-                            shared.mixer().push(id + audio::SCREEN_AUDIO, &pcm[..n]);
-                        }
+                        let t = d.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
+                        let pcm = decode_audio(&mut p.dec_sa, &mut p.next_sa, t, &d.data, &mut pcm);
+                        shared.mixer().push(id + audio::SCREEN_AUDIO, pcm);
                     }
                     Some(lane @ (1 | 2)) => {
                         let screen = lane == 2;
@@ -1019,6 +1059,31 @@ mod tests {
     async fn native_to_native_turn_only() {
         let (_server, url) = turn_server().await;
         call(Some(url)).await;
+    }
+
+    #[test]
+    fn lost_packets_are_filled() {
+        let mut enc = opus::Encoder::new(audio::RATE, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let _ = enc.set_inband_fec(true);
+        let _ = enc.set_packet_loss_perc(10);
+        let mut dec = opus::Decoder::new(audio::RATE, opus::Channels::Mono).unwrap();
+        let mut next = None;
+        let mut buf = vec![0f32; 5760 * 6];
+        let mut total = 0;
+        let mut out = [0u8; 1500];
+        for i in 0..20u64 {
+            let tone: Vec<f32> = (0..audio::FRAME).map(|k| ((i as usize * audio::FRAME + k) as f32 * 0.03).sin() * 0.4).collect();
+            let n = enc.encode_float(&tone, &mut out).unwrap();
+            // si perdono il 5°, il 9° e il 10°; il 12° arriva due volte
+            if [5, 9, 10].contains(&i) {
+                continue;
+            }
+            let reps = if i == 12 { 2 } else { 1 };
+            for _ in 0..reps {
+                total += decode_audio(&mut dec, &mut next, 1000 + i * audio::FRAME as u64, &out[..n], &mut buf).len();
+            }
+        }
+        assert_eq!(total, 20 * audio::FRAME, "l'audio deve restare lungo 20 pacchetti");
     }
 
     #[test]

@@ -819,6 +819,7 @@ export component AppWindow inherits Window {
     in property <bool> share-audio;
     in property <bool> share-audio-supported;
     in property <string> share-audio-note;
+    in property <int> share-mode: 1;
 
     // menu del tasto destro su una persona della chiamata
     in-out property <VMemberItem> menu-member;
@@ -847,6 +848,7 @@ export component AppWindow inherits Window {
     callback zoom-step(int);
     callback toggle-sounds();
     callback toggle-share-audio();
+    callback set-share-mode(int);
     callback cycle-input(int);
     callback cycle-output(int);
     callback create-invite();
@@ -1037,7 +1039,29 @@ export component AppWindow inherits Window {
                         IconBtn { icon: @image-url("icons/close.svg"); clicked => { root.picker-open = false; } }
                     }
                     Text { text: "Chi è in chiamata lo vede solo se preme \"guarda\"."; color: T.dim; font-size: 12px; }
-                    if root.share-audio-supported: HorizontalLayout {
+                    HorizontalLayout {
+                    spacing: 8px;
+                    for opt[i] in [
+                        { title: "Fluidità", sub: "720p · 60 fps · giochi" },
+                        { title: "Bilanciata", sub: "1080p · 30 fps" },
+                        { title: "Nitidezza", sub: "1440p · 15 fps · testo" },
+                    ]: Rectangle {
+                        horizontal-stretch: 1;
+                        height: 52px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: root.share-mode == i ? T.title : T.line;
+                        background: root.share-mode == i ? T.title.with-alpha(0.12) : opt-touch.has-hover ? T.hover : transparent;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: opt.title; color: root.share-mode == i ? T.title : T.head; font-weight: 700; horizontal-alignment: center; }
+                            Text { text: opt.sub; color: T.dim; font-size: 11px; horizontal-alignment: center; }
+                        }
+                        opt-touch := TouchArea { mouse-cursor: pointer; clicked => { root.set-share-mode(i); } }
+                    }
+                }
+                if root.share-audio-supported: HorizontalLayout {
                         spacing: 12px;
                         VerticalLayout {
                             alignment: center;

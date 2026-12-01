@@ -55,6 +55,8 @@ pub enum Cmd {
     MenuOpened(i64),
     ToggleSounds,
     ToggleShareAudio,
+    /// Qualità della condivisione schermo (0 fluidità, 1 bilanciata, 2 nitidezza).
+    SetShareMode(i32),
     /// Lo zoom è cambiato (lo applica l'interfaccia): va solo salvato.
     SaveZoom(f32),
     CycleInput(i32),
@@ -332,7 +334,9 @@ impl Client {
         let out = dev_label(&self.cfg.output_device);
         let sounds = self.cfg.sounds();
         let share_audio = self.cfg.share_audio();
+        let share_mode = self.cfg.share_mode().index();
         self.with_ui(move |ui| {
+            ui.set_share_mode(share_mode);
             ui.set_sounds(sounds);
             ui.set_share_audio(share_audio);
             ui.set_share_audio_supported(sysaudio::supported());
@@ -340,7 +344,7 @@ impl Client {
                 if sysaudio::excludes_call() {
                     "quello che senti tu, tranne le voci della chiamata"
                 } else {
-                    "tutto quello che esce dalle casse, comprese le voci della chiamata: chi guarda sentirà anche sé stesso"
+                    "tutto quello che esce dalle casse, comprese le voci della chiamata (per escluderle serve PipeWire)"
                 }
                 .into(),
             );
@@ -1112,9 +1116,10 @@ impl Client {
         );
         let sa_tx = session.screen_audio_tx.clone();
         let with_audio = self.cfg.share_audio() && sysaudio::supported();
+        let mode = self.cfg.share_mode();
         self.status("avvio la condivisione...", false);
         tokio::task::spawn_blocking(move || {
-            let r = media::start_screen(me, target, shared.clone(), tx, video::sink());
+            let r = media::start_screen(me, target, mode, shared.clone(), tx, video::sink());
             let a = (with_audio && r.is_ok()).then(|| sysaudio::start(shared, sa_tx));
             let _ = ev.send(Ev::ScreenStarted(gen, r, a));
         });
@@ -1264,6 +1269,11 @@ impl Client {
                         }
                     }
                 }
+            }
+            Cmd::SetShareMode(i) => {
+                self.cfg.share_mode = Some(i.clamp(0, 2));
+                self.cfg.save();
+                self.with_ui(move |ui| ui.set_share_mode(i.clamp(0, 2)));
             }
             Cmd::SaveZoom(z) => {
                 self.cfg.zoom = Some(z);

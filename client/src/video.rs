@@ -53,12 +53,23 @@ fn decode_loop(
         eprintln!("impossibile avviare il decoder H.264");
         return;
     };
+    // Con HSTLE_DEBUG=1 scrive ogni 5 secondi quanti fotogrammi al secondo arrivano.
+    let debug = std::env::var_os("HSTLE_DEBUG").is_some();
+    let (mut frames, mut since) = (0u32, std::time::Instant::now());
     while let Ok(data) = rx.recv() {
         match dec.decode(&data) {
             Ok(Some(yuv)) => {
                 let (w, h) = yuv.dimensions();
                 if w == 0 || h == 0 {
                     continue;
+                }
+                if debug {
+                    frames += 1;
+                    if since.elapsed().as_secs() >= 5 {
+                        let what = if screen { "schermo" } else { "webcam" };
+                        eprintln!("video da {id} ({what}): {w}x{h}, {:.1} fps", frames as f64 / since.elapsed().as_secs_f64());
+                        (frames, since) = (0, std::time::Instant::now());
+                    }
                 }
                 let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w as u32, h as u32);
                 yuv.write_rgb8(buf.make_mut_bytes());
