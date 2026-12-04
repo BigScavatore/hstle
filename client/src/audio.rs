@@ -392,9 +392,27 @@ fn find_output(pref: &str) -> Option<cpal::Device> {
 }
 
 /// Sceglie una configurazione: se possibile 48 kHz (niente ricampionamento) e float.
+/// Blocchi chiesti al sistema audio: 10 ms per il microfono, 20 ms per l'uscita.
+const INPUT_BLOCK: u32 = FRAME as u32 / 2;
+const OUTPUT_BLOCK: u32 = FRAME as u32;
+
+/// Con PulseAudio/PipeWire, se non si chiede una dimensione precisa il server sceglie buffer
+/// da ~2 secondi: la voce arriverebbe in grande ritardo. Gli altri sistemi (WASAPI, ALSA)
+/// scelgono già da soli buffer piccoli e lì non si cambia niente.
+fn low_latency(config: &mut StreamConfig, supported: &cpal::SupportedBufferSize, frames: u32) {
+    #[cfg(target_os = "linux")]
+    if cpal::default_host().id() == cpal::HostId::PulseAudio {
+        if let cpal::SupportedBufferSize::Range { min, max } = supported {
+            config.buffer_size = cpal::BufferSize::Fixed(frames.clamp(*min, *max));
+        }
+    }
+    let _ = (config, supported, frames);
+}
+
 fn pick_config(
     configs: Vec<cpal::SupportedStreamConfigRange>,
     default: Option<cpal::SupportedStreamConfig>,
+    block: u32,
 ) -> Option<(StreamConfig, SampleFormat)> {
     let rank = |f: SampleFormat| match f {
         SampleFormat::F32 => 0,
@@ -419,7 +437,9 @@ fn pick_config(
         return None;
     }
     let fmt = chosen.sample_format();
-    Some((chosen.config(), fmt))
+    let mut config = chosen.config();
+    low_latency(&mut config, chosen.buffer_size(), block);
+    Some((config, fmt))
 }
 
 // ---------- motore audio ----------
@@ -540,7 +560,7 @@ fn build_output(shared: &Arc<Shared>, pref: &str) -> Result<cpal::Stream, String
         .supported_output_configs()
         .map(|c| c.collect())
         .unwrap_or_default();
-    let (config, fmt) = pick_config(configs, dev.default_output_config().ok())
+    let (config, fmt) = pick_config(configs, dev.default_output_config().ok(), OUTPUT_BLOCK)
         .ok_or("formato dell'uscita audio non supportato")?;
     let stream = match fmt {
         SampleFormat::F32 => output_stream::<f32>(&dev, config, shared.clone()),
@@ -602,7 +622,7 @@ fn build_input(
         .supported_input_configs()
         .map(|c| c.collect())
         .unwrap_or_default();
-    let (config, fmt) = pick_config(configs, dev.default_input_config().ok())
+    let (config, fmt) = pick_config(configs, dev.default_input_config().ok(), INPUT_BLOCK)
         .ok_or("formato del microfono non supportato")?;
     // Il callback del microfono deve essere velocissimo: passa i campioni a un altro thread
     // che fa ricampionamento, riduzione del rumore e Opus.
@@ -785,6 +805,25 @@ mod tests {
         eprintln!("sistema audio: {:?}", cpal::default_host().id());
         eprintln!("ingressi: {:?}", list_inputs());
         eprintln!("uscite: {:?}", list_outputs());
+    }
+
+    /// Tiene aperti microfono e uscita per 4 s: intanto `pactl list sink-inputs` / `source-outputs`
+    /// mostra la latenza che il sistema audio ci ha dato.
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn latency_probe() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = start(Shared::new(false), String::new(), String::new(), tx).expect("audio");
+        eprintln!("microfono: {:?}", a.mic_error);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+    }
+
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn tone_2s() {
+        let tone: Vec<f32> = (0..RATE as usize * 2).map(|i| (i as f32 * std::f32::consts::TAU * 440.0 / RATE as f32).sin() * 0.5).collect();
+        play_standalone(tone, String::new());
+        std::thread::sleep(std::time::Duration::from_millis(2600));
     }
 
     #[test]

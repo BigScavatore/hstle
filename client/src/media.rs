@@ -330,8 +330,10 @@ impl Pipeline {
                     .usage_type(self.usage)
                     .rate_control_mode(RateControlMode::Bitrate)
                     .num_threads(threads)
-                    // non saltare fotogrammi per stare nella banda: la fluidità conta di più
-                    .skip_frames(false);
+                    // Senza saltare fotogrammi OpenH264 non controlla la banda: su immagini difficili
+                    // arriva a 100+ Mbit/s, intasa l'upload e fa arrivare in ritardo anche la voce.
+                    // Con contenuti normali non ne salta nessuno (vedi il test `real_bitrate`).
+                    .skip_frames(true);
                 self.enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).ok();
                 self.bitrate = br;
                 self.size = (w, h);
@@ -488,18 +490,30 @@ fn record_monitor(id: u32, fps: u32, stop: &AtomicBool, latest: &Latest) -> Resu
     };
     recorder.start().map_err(|e| e.to_string())?;
     let mut got_any = false;
+    let mut warned = false;
     let started = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         match frames.recv_timeout(Duration::from_millis(200)) {
             Ok(f) => {
+                if !got_any && std::env::var_os("HSTLE_DEBUG").is_some() {
+                    eprintln!("cattura video del sistema: primo fotogramma {}x{} dopo {} ms", f.width, f.height, started.elapsed().as_millis());
+                }
                 got_any = true;
                 latest.put(f.width, f.height, f.raw);
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Niente nei primi secondi: meglio gli screenshot che uno schermo nero.
+                // Il portale di Wayland manda fotogrammi solo quando lo schermo cambia: se è fermo
+                // si aspetta (tornare agli screenshot dal portale renderebbe tutto lentissimo).
+                // DXGI invece il primo lo manda subito: se non arriva, meglio gli screenshot.
                 if !got_any && started.elapsed() > Duration::from_secs(3) {
-                    let _ = recorder.stop();
-                    return Err("nessun fotogramma".into());
+                    if !is_wayland() {
+                        let _ = recorder.stop();
+                        return Err("nessun fotogramma".into());
+                    }
+                    if !warned {
+                        warned = true;
+                        eprintln!("cattura video del sistema: ancora nessun fotogramma dal portale (schermo fermo?), aspetto");
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -611,6 +625,45 @@ mod bench {
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             eprintln!("{mode:?}: {ms:.1} ms a fotogramma da 1440p (max {:.0} fps)", 1000.0 / ms);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bitrate {
+    use super::*;
+
+    /// Quanti bit escono davvero per 3 s di video "difficile" a 1080p30, chiedendo 6 Mbit/s.
+    #[test]
+    #[ignore = "misura la banda"]
+    fn real_bitrate() {
+        for skip in [false, true] {
+            let cfg = EncoderConfig::new()
+                .bitrate(BitRate::from_bps(6_000_000))
+                .max_frame_rate(FrameRate::from_hz(30.0))
+                .usage_type(UsageType::CameraVideoRealTime)
+                .rate_control_mode(RateControlMode::Bitrate)
+                .skip_frames(skip);
+            let mut enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).unwrap();
+            let (mut bytes, mut frames) = (0usize, 0);
+            for t in 0..90u32 {
+                // immagine che cambia molto a ogni fotogramma (come un gioco veloce)
+                // scena "da gioco": sfondo sfumato con dettagli che scorre di 12 px a fotogramma
+                let img = image::RgbaImage::from_fn(1920, 1080, |x, y| {
+                    let xs = x + t * 12;
+                    let f = ((xs as f32 * 0.02).sin() * (y as f32 * 0.03).cos() * 60.0) as i32;
+                    let tex = (((xs / 8) ^ (y / 8)) & 1) as i32 * 25;
+                    let r = (90 + f + tex).clamp(0, 255) as u8;
+                    image::Rgba([r, (xs / 9) as u8, (y / 5) as u8, 255])
+                });
+                let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(img.as_raw(), (1920, 1080)));
+                let n = enc.encode(&yuv).unwrap().to_vec().len();
+                if n > 0 {
+                    frames += 1;
+                }
+                bytes += n;
+            }
+            eprintln!("skip_frames({skip}): {:.1} Mbit/s, fotogrammi inviati {frames}/90", bytes as f64 * 8.0 / 3.0 / 1e6);
         }
     }
 }

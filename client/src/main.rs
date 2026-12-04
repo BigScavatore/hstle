@@ -21,6 +21,7 @@ slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
     update::remember_exe();
+    debug_log::init();
     // Su Windows l'app non ha una console: con HSTLE_DEBUG=1 se ne apre una per i messaggi
     // (errori del microfono, fotogrammi al secondo, pacchetti persi...).
     #[cfg(windows)]
@@ -134,4 +135,33 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     avatars.on_image(|id, _| avatars::get(id as i64).unwrap_or_default());
     avatars.on_has(|id, _| avatars::get(id as i64).is_some());
 
+}
+
+/// Con HSTLE_DEBUG=1 si vedono anche i messaggi interni delle librerie (per esempio la cattura
+/// dello schermo su Wayland), non solo quelli di Hstle.
+mod debug_log {
+    struct Logger;
+
+    impl log::Log for Logger {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn || (m.target().starts_with("xcap") && m.level() <= log::Level::Info)
+        }
+
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    pub fn init() {
+        if std::env::var_os("HSTLE_DEBUG").is_some() {
+            static LOGGER: Logger = Logger;
+            if log::set_logger(&LOGGER).is_ok() {
+                log::set_max_level(log::LevelFilter::Info);
+            }
+        }
+    }
 }
