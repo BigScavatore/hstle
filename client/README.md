@@ -38,7 +38,7 @@ persone dal browser, dall'app Electron e da questo client.
   si adatta alla rete (40–200 ms) e recupera da solo il ritardo, senza salti.
 - **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
-**Non ancora** (le prossime fasi): audio del computer su macOS, messaggi privati, allegati (si vede
+**Non ancora** (le prossime fasi): build per macOS, messaggi privati, allegati (si vede
 solo il nome del file), cancellazione dell'eco (usa le cuffie), TURN su TCP/TLS (`turns:`).
 
 Il video viaggia in H.264, che i browser (Chrome, Edge, Firefox) e l'app Electron gestiscono già.
@@ -67,8 +67,21 @@ sudo apt install libasound2-dev libxkbcommon-dev libfontconfig1-dev libwayland-d
   libpipewire-0.3-dev libclang-dev libxcb1-dev libxcb-randr0-dev libdbus-1-dev libegl-dev libgbm-dev cmake
 ```
 
-Gli eseguibili per Windows, macOS e Linux si possono creare da GitHub:
-*Actions → Client nativo → Run workflow*, oppure creando un tag `client-v0.1.0`.
+## Release e aggiornamenti automatici
+
+Ogni merge su `main` che tocca `client/` fa partire il workflow *Client nativo*: compila per
+Windows e Linux e, se entrambe le build riescono, pubblica da solo una Release con il numero
+successivo (`client-v0.1.3`, `client-v0.1.4`, ...) e l'elenco delle modifiche.
+
+Il client controlla le Release all'avvio e ogni 6 ore. Se ce n'è una più nuova scarica
+l'eseguibile, controlla che sia integro (SHA-256 pubblicato insieme), sostituisce quello in uso
+e mostra "Hstle x.y.z è installato" con il pulsante *riavvia ora*; altrimenti la versione nuova
+parte al prossimo avvio. Si può spegnere dalle impostazioni (*Aggiornamenti automatici*).
+Se l'eseguibile sta in una cartella dove non si può scrivere, il client propone di scaricarlo a mano.
+
+Solo le build del workflow hanno un numero di versione (`HSTLE_VERSION`): quelle compilate a mano
+o con *Run workflow* non si aggiornano da sole. Per provare gli aggiornamenti con un server locale
+c'è `HSTLE_UPDATE_URL` (indirizzo di un JSON come quello di `releases/latest` di GitHub).
 
 ## Come è fatto
 
