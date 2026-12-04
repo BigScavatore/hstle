@@ -44,8 +44,14 @@ persone dal browser, dall'app Electron e da questo client.
 - **Dispositivi audio** da un elenco (impostazioni → *cambia*), applicati subito anche durante una
   chiamata, con la barra del livello del microfono per provarlo e il motivo se non si apre. Su Linux si passa da
   PulseAudio/PipeWire: si vedono i nomi veri delle schede, non le decine di voci tecniche di ALSA.
+  Il client chiede blocchi da 10 ms (microfono) e 20 ms (uscita): lasciando decidere al server,
+  PulseAudio userebbe buffer da circa 2 secondi.
 - **Linux Wayland**: lo schermo si cattura con il portale ScreenCast (PipeWire), che all'avvio della
-  condivisione chiede quale schermo usare; su X11 si continua con la cattura diretta.
+  condivisione chiede quale schermo usare; su X11 si continua con la cattura diretta. Il portale
+  manda fotogrammi solo quando lo schermo cambia: se all'inizio è fermo, si aspetta.
+- **Banda della stream sotto controllo**: se un'immagine è troppo difficile per la banda scelta,
+  il codificatore salta qualche fotogramma invece di sforare (altrimenti l'upload si intasa e
+  anche la voce arriva in ritardo).
 - **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
 **Non ancora** (le prossime fasi): build per macOS, messaggi privati, allegati (si vede
