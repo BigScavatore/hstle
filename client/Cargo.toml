@@ -37,6 +37,8 @@ sha2 = "0.11.3"
 [target.'cfg(windows)'.dependencies]
 # Audio del computer nella condivisione schermo, escluso quello di Hstle (niente voci rimandate indietro).
 wasapi = "0.28"
+# Con HSTLE_DEBUG=1 si apre una console per i messaggi (l'app non ne ha una).
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
 
 [build-dependencies]
 slint-build = "1.19"

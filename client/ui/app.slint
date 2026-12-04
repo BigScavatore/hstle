@@ -614,6 +614,8 @@ component SettingsView inherits Rectangle {
     in property <[string]> device-options;
     in property <int> device-current: -1;
     in-out property <bool> device-input;
+    in property <float> mic-level;
+    in property <string> mic-note;
     callback list-devices(bool);
     callback pick-device(bool, int);
     callback create-invite();
@@ -735,7 +737,32 @@ component SettingsView inherits Rectangle {
                         }
                     }
                 }
-                Text { text: "Un dispositivo nuovo si usa dalla prossima volta che entri in un canale vocale. L'eco non viene ancora cancellata: meglio le cuffie."; color: T.dim; font-size: 12px; wrap: word-wrap; }
+                // prova del microfono
+                Rectangle {
+                    height: 56px;
+                    border-radius: 6px;
+                    background: T.field;
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: center;
+                        spacing: 8px;
+                        Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: T.line;
+                            Rectangle {
+                                x: 0;
+                                width: parent.width * root.mic-level;
+                                border-radius: 4px;
+                                background: root.mic-level > 0.85 ? T.bad : T.ok;
+                                animate width { duration: 90ms; }
+                            }
+                        }
+                        Text { text: root.mic-note; color: T.dim; font-size: 12px; overflow: elide; }
+                    }
+                }
+                Text { text: "Il dispositivo scelto si usa subito, anche durante una chiamata. L'eco non viene ancora cancellata: meglio le cuffie."; color: T.dim; font-size: 12px; wrap: word-wrap; }
 
                 Rectangle {
                     height: 64px;
@@ -967,8 +994,12 @@ export component AppWindow inherits Window {
     callback open-update-page();
     in property <[string]> device-options;
     in property <int> device-current: -1;
+    in property <float> mic-level;
+    in property <string> mic-note;
     callback list-devices(bool);
     callback pick-device(bool, int);
+    callback settings-toggled(bool);
+    changed settings-open => { root.settings-toggled(self.settings-open); }
     callback create-invite();
     callback watch(int, bool);
     callback tile-clicked(string);
@@ -1191,6 +1222,8 @@ export component AppWindow inherits Window {
             toggle-sounds => { root.toggle-sounds(); }
             toggle-noise => { root.toggle-noise(); }
             device-options: root.device-options;
+            mic-level: root.mic-level;
+            mic-note: root.mic-note;
             device-current: root.device-current;
             list-devices(input) => { root.list-devices(input); }
             pick-device(input, i) => { root.pick-device(input, i); }

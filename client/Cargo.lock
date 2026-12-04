@@ -2481,6 +2481,7 @@ dependencies = [
  "ureq",
  "wasapi",
  "webrtc-util",
+ "windows-sys 0.59.0",
  "xcap",
 ]
 

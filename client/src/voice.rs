@@ -52,8 +52,12 @@ pub struct Session {
     /// Pacchetti Opus dell'audio del computer (condivisione schermo), solo per chi guarda.
     pub screen_audio_tx: UnboundedSender<Vec<u8>>,
     task: tokio::task::JoinHandle<()>,
-    _audio: audio::Audio,
+    /// Microfono e altoparlanti: si possono riaprire (cambio di dispositivo durante la chiamata).
+    audio: Option<audio::Audio>,
+    /// Dove il microfono manda i pacchetti Opus (resta lo stesso quando si riapre l'audio).
+    packets: UnboundedSender<Vec<u8>>,
     pub has_mic: bool,
+    pub mic_error: Option<String>,
     /// C'è un relè TURN (per le connessioni che non riescono a passare direttamente).
     pub relayed: bool,
 }
@@ -61,6 +65,21 @@ pub struct Session {
 impl Session {
     pub fn send(&self, c: VCmd) {
         let _ = self.cmd.send(c);
+    }
+
+    /// Toglie microfono e altoparlanti attuali (per riaprirli con altri dispositivi).
+    pub fn take_audio(&mut self) -> Option<audio::Audio> {
+        self.audio.take()
+    }
+
+    pub fn packets(&self) -> UnboundedSender<Vec<u8>> {
+        self.packets.clone()
+    }
+
+    pub fn set_audio(&mut self, a: audio::Audio) {
+        self.has_mic = a.has_mic;
+        self.mic_error = a.mic_error.clone();
+        self.audio = Some(a);
     }
 }
 
@@ -89,10 +108,12 @@ pub async fn start(
     let (sock, host, srflx) = gathering.await.map_err(|e| e.to_string())??;
     let (pkt_tx, pkt_rx) = unbounded_channel::<Vec<u8>>();
     let sh = shared.clone();
+    let packets = pkt_tx.clone();
     let audio = tokio::task::spawn_blocking(move || audio::start(sh, input, output, pkt_tx))
         .await
         .map_err(|e| e.to_string())??;
     let has_mic = audio.has_mic;
+    let mic_error = audio.mic_error.clone();
     let relayed = relay.is_some();
     let h = spawn_engine(sock, host, srflx, relay, false, shared, events, sink, pkt_rx)?;
     Ok(Session {
@@ -100,8 +121,10 @@ pub async fn start(
         video_tx: h.video,
         screen_audio_tx: h.screen_audio,
         task: h.task,
-        _audio: audio,
+        audio: Some(audio),
+        packets,
         has_mic,
+        mic_error,
         relayed,
     })
 }

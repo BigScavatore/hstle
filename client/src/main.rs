@@ -21,6 +21,15 @@ slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
     update::remember_exe();
+    // Su Windows l'app non ha una console: con HSTLE_DEBUG=1 se ne apre una per i messaggi
+    // (errori del microfono, fotogrammi al secondo, pacchetti persi...).
+    #[cfg(windows)]
+    if std::env::var_os("HSTLE_DEBUG").is_some() {
+        // SAFETY: nessun requisito; se c'è già una console non fa niente.
+        unsafe {
+            windows_sys::Win32::System::Console::AllocConsole();
+        }
+    }
     // Due thread bastano: rete e voce sono leggere.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -95,6 +104,7 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     }
     on!(on_list_devices, |input| Cmd::ListDevices(input));
     on!(on_pick_device, |input, i| Cmd::PickDevice(input, i));
+    on!(on_settings_toggled, |open| Cmd::SettingsOpen(open));
     on!(on_create_invite, | | Cmd::CreateInvite);
     on!(on_watch, |id, on| Cmd::Watch(id as i64, on));
     on!(on_toggle_cam, | | Cmd::ToggleCam);

@@ -67,6 +67,8 @@ pub enum Cmd {
     ListDevices(bool),
     /// Scelta dal menu: posizione nell'elenco mostrato (0 = predefinito di sistema).
     PickDevice(bool, i32),
+    /// Impostazioni aperte o chiuse (per la prova del microfono).
+    SettingsOpen(bool),
     CreateInvite,
     /// Guardare (o smettere di guardare) lo schermo condiviso da una persona.
     Watch(i64, bool),
@@ -89,6 +91,10 @@ enum Ev {
     Voice(VEvent),
     Invite(Result<String, String>),
     Devices(bool, Vec<String>),
+    /// Microfono e altoparlanti riaperti in chiamata dopo un cambio di dispositivo.
+    AudioRestarted(u64, Result<audio::Audio, String>),
+    /// Prova del microfono avviata (numero della richiesta, per scartare quelle vecchie).
+    Meter(u64, Result<audio::Meter, String>),
     /// Immagine del profilo scaricata (None = da togliere).
     Avatar(i64, i64, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
     Sources(Vec<media::SourceInfo>),
@@ -225,6 +231,10 @@ struct Client {
     update_page: String,
     /// Dispositivi mostrati nel menu ("" = predefinito di sistema), per sapere cosa si è scelto.
     dev_options: Vec<String>,
+    settings_open: bool,
+    /// Prova del microfono (impostazioni aperte, fuori dalla chiamata).
+    meter: Option<audio::Meter>,
+    meter_gen: u64,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -259,6 +269,9 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         update_done: false,
         update_page: String::new(),
         dev_options: Vec::new(),
+        settings_open: false,
+        meter: None,
+        meter_gen: 0,
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
@@ -285,6 +298,7 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
             _ = updates.tick() => c.check_update(),
             _ = tick.tick() => {
                 n = n.wrapping_add(1);
+                c.update_mic_level();
                 c.update_speaking();
                 // con HSTLE_DEBUG=1, ogni 10 s: come arriva la voce di ognuno
                 if n.is_multiple_of(67) && std::env::var_os("HSTLE_DEBUG").is_some() {
@@ -608,6 +622,63 @@ impl Client {
         }
     }
 
+    /// Barra del livello del microfono nelle impostazioni.
+    fn update_mic_level(&self) {
+        if !self.settings_open {
+            return;
+        }
+        let (level, note) = if let (Some(v), true) = (&self.voice, self.voice_joined) {
+            let note = match &v.mic_error {
+                Some(e) => format!("il microfono non si è aperto: {e}"),
+                None if self.shared.muted.load(Ordering::Relaxed) || self.shared.deaf.load(Ordering::Relaxed) => {
+                    "sei muto: riattiva il microfono per vedere il livello".to_string()
+                }
+                None => "parla: la barra deve muoversi".to_string(),
+            };
+            (self.shared.my_level(), note)
+        } else if let Some(m) = &self.meter {
+            let note = match &m.mic_error {
+                Some(e) => format!("il microfono non si è aperto: {e}"),
+                None => "parla: la barra deve muoversi".to_string(),
+            };
+            (m.shared.my_level(), note)
+        } else {
+            (0.0, "apro il microfono...".to_string())
+        };
+        let bar = audio::level_bar(level);
+        self.with_ui(move |ui| {
+            ui.set_mic_level(bar);
+            ui.set_mic_note(note.into());
+        });
+    }
+
+    /// Apre (o riapre) la prova del microfono, se servono: impostazioni aperte e fuori chiamata.
+    fn restart_meter(&mut self) {
+        self.meter = None;
+        self.meter_gen += 1;
+        if !self.settings_open || self.voice.is_some() {
+            return;
+        }
+        let (gen, ev) = (self.meter_gen, self.ev.clone());
+        let (input, output, noise) = (self.cfg.input_device.clone(), self.cfg.output_device.clone(), self.cfg.noise());
+        tokio::task::spawn_blocking(move || {
+            let _ = ev.send(Ev::Meter(gen, audio::start_meter(input, output, noise)));
+        });
+    }
+
+    /// Dispositivo cambiato durante la chiamata: si riaprono microfono e altoparlanti subito.
+    fn restart_call_audio(&mut self) {
+        let Some(session) = self.voice.as_mut() else { return };
+        let old = session.take_audio();
+        let packets = session.packets();
+        let (shared, gen, ev) = (self.shared.clone(), self.voice_gen, self.ev.clone());
+        let (input, output) = (self.cfg.input_device.clone(), self.cfg.output_device.clone());
+        tokio::task::spawn_blocking(move || {
+            drop(old); // prima si chiude il dispositivo vecchio
+            let _ = ev.send(Ev::AudioRestarted(gen, audio::start(shared, input, output, packets)));
+        });
+    }
+
     fn check_update(&mut self) {
         if !self.cfg.auto_update() || self.update_busy || self.update_done || update::VERSION.is_none() {
             return;
@@ -645,8 +716,8 @@ impl Client {
             .and_then(|id| self.st.vchannels.iter().find(|c| c.id == id))
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        let note = if self.voice.as_ref().is_some_and(|v| !v.has_mic) {
-            "senza microfono: solo ascolto".to_string()
+        let note = if let Some(e) = self.voice.as_ref().and_then(|v| v.mic_error.clone()) {
+            format!("senza microfono: {e}")
         } else {
             String::new()
         };
@@ -1039,6 +1110,9 @@ impl Client {
         self.watching.clear();
         self.shared.mixer().clear();
         self.with_ui(|ui| ui.set_call_view(false));
+        if self.settings_open && self.meter.is_none() {
+            self.restart_meter();
+        }
         if was_in {
             self.play(Sound::Leave);
         }
@@ -1053,6 +1127,9 @@ impl Client {
             return;
         }
         self.stop_voice(true);
+        // in chiamata il livello del microfono arriva dalla chiamata stessa
+        self.meter = None;
+        self.meter_gen += 1;
         self.voice_channel = Some(channel);
         self.voice_gen += 1;
         let gen = self.voice_gen;
@@ -1369,6 +1446,15 @@ impl Client {
                     self.with_ui(move |ui| ui.set_output_device(label.into()));
                 }
                 self.cfg.save();
+                if self.voice.is_some() {
+                    self.restart_call_audio();
+                } else {
+                    self.restart_meter();
+                }
+            }
+            Cmd::SettingsOpen(open) => {
+                self.settings_open = open;
+                self.restart_meter();
             }
             Cmd::Watch(id, on) => self.set_watch(id, on),
             Cmd::ToggleCam => self.toggle_cam(),
@@ -1558,6 +1644,36 @@ impl Client {
                 }
             }
             Ev::ProfileNote(note) => self.with_ui(move |ui| ui.set_profile_note(note.into())),
+            Ev::AudioRestarted(gen, r) => {
+                if gen != self.voice_gen {
+                    return; // nel frattempo si è usciti dalla chiamata
+                }
+                match (r, self.voice.as_mut()) {
+                    (Ok(a), Some(session)) => {
+                        let msg = match &a.mic_error {
+                            Some(e) => (format!("il microfono non si è aperto: {e}"), true),
+                            None => ("dispositivi cambiati".to_string(), false),
+                        };
+                        session.set_audio(a);
+                        self.status(msg.0, msg.1);
+                    }
+                    (Err(e), _) => self.status(format!("audio non disponibile: {e}"), true),
+                    _ => {}
+                }
+                self.push_voice();
+            }
+            Ev::Meter(gen, r) => {
+                if gen != self.meter_gen {
+                    return;
+                }
+                match r {
+                    Ok(m) => self.meter = Some(m),
+                    Err(e) => {
+                        let note = format!("audio non disponibile: {e}");
+                        self.with_ui(move |ui| ui.set_mic_note(note.into()));
+                    }
+                }
+            }
             Ev::Devices(input, list) => {
                 let current = if input { self.cfg.input_device.clone() } else { self.cfg.output_device.clone() };
                 // posizione 0 = predefinito di sistema
