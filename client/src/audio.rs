@@ -428,6 +428,8 @@ pub struct Audio {
     stop: mpsc::Sender<()>,
     thread: Option<JoinHandle<()>>,
     pub has_mic: bool,
+    /// Perché il microfono non si è aperto (da mostrare: su Windows non c'è una console).
+    pub mic_error: Option<String>,
 }
 
 impl Drop for Audio {
@@ -448,7 +450,7 @@ pub fn start(
     packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<Audio, String> {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<bool, String>>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<Option<String>, String>>();
     // Gli stream di cpal non sempre si possono spostare tra thread: nascono e muoiono qui.
     let thread = std::thread::Builder::new()
         .name("hstle-audio".into())
@@ -461,21 +463,22 @@ pub fn start(
                 }
             };
             let input = build_input(&shared, &input_pref, packets);
-            let has_mic = input.is_ok();
-            if let Err(e) = &input {
+            let mic_error = input.as_ref().err().cloned();
+            if let Some(e) = &mic_error {
                 eprintln!("microfono: {e}");
             }
-            let _ = ready_tx.send(Ok(has_mic));
+            let _ = ready_tx.send(Ok(mic_error));
             let _ = stop_rx.recv();
             drop(input);
             drop(out);
         })
         .map_err(|e| e.to_string())?;
     match ready_rx.recv() {
-        Ok(Ok(has_mic)) => Ok(Audio {
+        Ok(Ok(mic_error)) => Ok(Audio {
             stop: stop_tx,
             thread: Some(thread),
-            has_mic,
+            has_mic: mic_error.is_none(),
+            mic_error,
         }),
         Ok(Err(e)) => {
             let _ = thread.join();
@@ -483,6 +486,35 @@ pub fn start(
         }
         Err(_) => Err("il thread audio si è chiuso".into()),
     }
+}
+
+/// Prova del microfono fuori dalla chiamata: lo apre (come in chiamata, con la riduzione del
+/// rumore) solo per mostrarne il livello nelle impostazioni. I pacchetti non vanno da nessuna parte.
+pub struct Meter {
+    _audio: Audio,
+    pub shared: Arc<Shared>,
+    _packets: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    pub mic_error: Option<String>,
+}
+
+pub fn start_meter(input: String, output: String, noise: bool) -> Result<Meter, String> {
+    let shared = Shared::new(noise);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let audio = start(shared.clone(), input, output, tx)?;
+    Ok(Meter {
+        mic_error: audio.mic_error.clone(),
+        _audio: audio,
+        shared,
+        _packets: rx,
+    })
+}
+
+/// Livello (RMS) -> 0..1 per la barra: scala in decibel, da -60 dB a 0.
+pub fn level_bar(rms: f32) -> f32 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * rms.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 /// Suona `pcm` (48 kHz mono) aprendo l'uscita solo per il tempo necessario:
@@ -565,7 +597,7 @@ fn build_input(
     pref: &str,
     packets: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<cpal::Stream, String> {
-    let dev = find_input(pref).ok_or("nessun microfono")?;
+    let dev = find_input(pref).ok_or("nessun microfono trovato")?;
     let configs = dev
         .supported_input_configs()
         .map(|c| c.collect())

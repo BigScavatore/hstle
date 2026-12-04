@@ -41,7 +41,8 @@ persone dal browser, dall'app Electron e da questo client.
 - **Voce senza scatti**: i pacchetti persi in rete si ricostruiscono (FEC e PLC di Opus), il buffer
   si adatta alla rete (40–200 ms) e il ritardo accumulato si recupera togliendo 10 ms di silenzio
   (o, se l'altro parla di continuo, 10 ms con una dissolvenza: niente campioni saltati, che gracchiano).
-- **Dispositivi audio** da un elenco (impostazioni → *cambia*). Su Linux si passa da
+- **Dispositivi audio** da un elenco (impostazioni → *cambia*), applicati subito anche durante una
+  chiamata, con la barra del livello del microfono per provarlo e il motivo se non si apre. Su Linux si passa da
   PulseAudio/PipeWire: si vedono i nomi veri delle schede, non le decine di voci tecniche di ALSA.
 - **Linux Wayland**: lo schermo si cattura con il portale ScreenCast (PipeWire), che all'avvio della
   condivisione chiede quale schermo usare; su X11 si continua con la cattura diretta.
@@ -126,6 +127,6 @@ Prove che servono hardware o servizi, da lanciare a mano con `-- --ignored`: `pi
 (tempi di codifica dello schermo, meglio con `--release`), `pipewire_excludes_own_audio` (su Linux
 con PipeWire), `standalone_sound`.
 
-Con `HSTLE_DEBUG=1` il client scrive ogni 5 secondi risoluzione e fotogrammi al secondo dei video
+Con `HSTLE_DEBUG=1` (su Windows si apre una console apposta) il client scrive ogni 5 secondi risoluzione e fotogrammi al secondo dei video
 che riceve e, ogni 10 secondi, come arriva la voce di ognuno: pacchetti persi in rete, buchi,
 ritardo del buffer. Se i pacchetti persi crescono la causa è la rete (o il server TURN), non Hstle.
