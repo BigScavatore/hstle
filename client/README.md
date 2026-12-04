@@ -21,6 +21,10 @@ persone dal browser, dall'app Electron e da questo client.
 - Scelta di microfono e uscita audio, creazione di inviti
 - **Video in arrivo**: webcam degli altri e condivisioni schermo (con il loro audio). Chi condivide
   ha il badge `live` accanto al nome: un clic e lo guardi. Clic su un riquadro per metterlo in grande.
+- **Vista della chiamata**: guardando una stream (o cliccando il canale vocale in cui sei) i video
+  prendono tutto lo spazio al posto della chat; senza video si vede chi c'è e chi parla. Si torna
+  alla chat cliccando un canale di testo.
+- **Schermo intero**: doppio clic su un video o pulsante in alto a destra del riquadro; Esc per uscire.
 - **Video in uscita**: la tua webcam e la condivisione di uno schermo o di una finestra (pulsanti nel
   pannello della chiamata). Lo schermo arriva solo a chi preme "guarda", come nel client web.
 - **Qualità della condivisione**, da scegliere prima di condividere: *Fluidità* (720p fino a 60 fps,
@@ -34,8 +38,13 @@ persone dal browser, dall'app Electron e da questo client.
   compare un'uscita "Hstle (audio condiviso)" a cui Hstle collega gli altri programmi, che
   continuano a suonare anche sulle tue casse. Con il solo PulseAudio si registra tutto quello che
   esce dalle casse, voci comprese, e l'interruttore parte spento.
-- **Voce senza scatti**: i pacchetti persi in rete si ricostruiscono (FEC e PLC di Opus) e il buffer
-  si adatta alla rete (40–200 ms) e recupera da solo il ritardo, senza salti.
+- **Voce senza scatti**: i pacchetti persi in rete si ricostruiscono (FEC e PLC di Opus), il buffer
+  si adatta alla rete (40–200 ms) e il ritardo accumulato si recupera togliendo 10 ms di silenzio
+  (o, se l'altro parla di continuo, 10 ms con una dissolvenza: niente campioni saltati, che gracchiano).
+- **Dispositivi audio** da un elenco (impostazioni → *cambia*). Su Linux si passa da
+  PulseAudio/PipeWire: si vedono i nomi veri delle schede, non le decine di voci tecniche di ALSA.
+- **Linux Wayland**: lo schermo si cattura con il portale ScreenCast (PipeWire), che all'avvio della
+  condivisione chiede quale schermo usare; su X11 si continua con la cattura diretta.
 - **Profilo**: immagine (ritagliata al centro e compressa), nome visualizzato, presentazione, colore.
 
 **Non ancora** (le prossime fasi): build per macOS, messaggi privati, allegati (si vede
@@ -118,4 +127,5 @@ Prove che servono hardware o servizi, da lanciare a mano con `-- --ignored`: `pi
 con PipeWire), `standalone_sound`.
 
 Con `HSTLE_DEBUG=1` il client scrive ogni 5 secondi risoluzione e fotogrammi al secondo dei video
-che riceve.
+che riceve e, ogni 10 secondi, come arriva la voce di ognuno: pacchetti persi in rete, buchi,
+ritardo del buffer. Se i pacchetti persi crescono la causa è la rete (o il server TURN), non Hstle.

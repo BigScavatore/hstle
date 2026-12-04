@@ -153,7 +153,14 @@ impl VideoUi {
                 ui.set_main_tile(tile_of(s));
                 ui.set_has_main(true);
             }
-            None => ui.set_has_main(false),
+            None => {
+                ui.set_has_main(false);
+                // la stream a schermo intero è finita: si esce
+                if ui.get_video_fullscreen() {
+                    ui.set_video_fullscreen(false);
+                    ui.window().set_fullscreen(false);
+                }
+            }
         }
     }
 }
@@ -184,6 +191,28 @@ pub fn set_streams(list: Vec<(i64, String, bool)>) {
         }
         v.streams = new;
         v.rebuild();
+    });
+}
+
+/// Schermo intero per un riquadro (doppio clic o pulsante): diventa quello in grande e la
+/// finestra va a schermo intero.
+pub fn fullscreen(key: &str) {
+    with(|v| {
+        v.focus = Some(key.to_string());
+        v.rebuild();
+        if let Some(ui) = v.ui.upgrade() {
+            ui.set_video_fullscreen(true);
+            ui.window().set_fullscreen(true);
+        }
+    });
+}
+
+pub fn exit_fullscreen() {
+    with(|v| {
+        if let Some(ui) = v.ui.upgrade() {
+            ui.set_video_fullscreen(false);
+            ui.window().set_fullscreen(false);
+        }
     });
 }
 

@@ -21,9 +21,14 @@ const TARGET_MIN: usize = FRAME * 2;
 const TARGET_MAX: usize = FRAME * 10;
 /// Oltre questa soglia si butta il vecchio (solo in casi estremi: di norma basta l'accelerazione).
 const MAX_BUFFER: usize = RATE as usize;
-/// Se il buffer supera l'obiettivo di tanto, si salta un campione ogni tanti: recupera il
-/// ritardo (orologi delle schede audio diversi, raffiche di pacchetti) senza buchi udibili.
-const SKIP_EVERY: usize = 40;
+/// Ritardo in più rispetto all'obiettivo oltre il quale si tolgono 10 ms di silenzio...
+const EXCESS_QUIET: usize = FRAME * 3;
+/// ...e oltre il quale si tolgono 10 ms anche mentre l'altro parla (con una dissolvenza).
+const EXCESS_ANY: usize = FRAME * 8;
+/// Sotto questo livello un pezzo da 10 ms conta come silenzio.
+const QUIET: f32 = 0.004;
+/// Dissolvenze (campioni): per unire i pezzi tolti e alla ripresa dopo un buco. 2 ms.
+const FADE: usize = 96;
 /// Pezzi da 10 ms senza buchi dopo i quali il buffer prova a ridursi un po' (circa 8 s).
 const STABLE_CHUNKS: u32 = 800;
 
@@ -75,8 +80,22 @@ struct PeerBuf {
     underrun_at: Option<std::time::Instant>,
     /// Pezzi suonati senza svuotarsi.
     stable: u32,
-    /// Contatore per saltare un campione ogni SKIP_EVERY quando si è troppo indietro.
-    skip_phase: usize,
+    /// Campioni di dissolvenza in entrata ancora da fare (dopo un buco).
+    fade_in: usize,
+    /// Statistiche per HSTLE_DEBUG.
+    pub stats: PeerStats,
+}
+
+/// Cosa è successo all'audio di una persona (per capire se i problemi vengono dalla rete).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PeerStats {
+    /// Pacchetti persi in rete (ricostruiti con FEC o PLC).
+    pub lost: u64,
+    /// Volte in cui il buffer si è svuotato (buco udibile).
+    pub underruns: u64,
+    /// Pezzi da 10 ms tolti per recuperare ritardo: in silenzio / mentre parlava.
+    pub dropped_quiet: u64,
+    pub dropped_voice: u64,
 }
 
 impl PeerBuf {
@@ -88,21 +107,43 @@ impl PeerBuf {
             target: TARGET_START,
             underrun_at: None,
             stable: 0,
-            skip_phase: 0,
+            fade_in: 0,
+            stats: PeerStats::default(),
         }
     }
 
-    /// Prossimo campione, o None se il buffer è vuoto.
-    fn next_sample(&mut self) -> Option<f32> {
-        if self.buf.len() > self.target + FRAME * 4 {
-            self.skip_phase += 1;
-            if self.skip_phase >= SKIP_EVERY {
-                self.skip_phase = 0;
-                self.buf.pop_front();
-            }
+    /// Troppo ritardo accumulato (raffiche di pacchetti, orologi delle schede audio diversi):
+    /// si tolgono `n` campioni, di preferenza silenzio. Saltare campioni sparsi invece
+    /// gracchia: ogni salto è uno scalino nell'onda.
+    fn catch_up(&mut self, n: usize) {
+        let excess = self.buf.len().saturating_sub(self.target);
+        if excess <= EXCESS_QUIET || self.buf.len() < 2 * n + FADE {
+            return;
         }
-        self.buf.pop_front()
+        let level = rms_deque(&self.buf, n);
+        if level < QUIET {
+            self.buf.drain(..n);
+            self.stats.dropped_quiet += 1;
+        } else if excess > EXCESS_ANY {
+            // dissolvenza tra quello che c'era prima e quello che c'è dopo il pezzo tolto
+            for i in 0..FADE {
+                let w = (i as f32 + 0.5) / FADE as f32;
+                let a = self.buf[i];
+                let b = self.buf[n + i];
+                self.buf[n + i] = a * (1.0 - w) + b * w;
+            }
+            self.buf.drain(..n);
+            self.stats.dropped_voice += 1;
+        }
     }
+}
+
+fn rms_deque(buf: &VecDeque<f32>, n: usize) -> f32 {
+    let n = n.min(buf.len());
+    if n == 0 {
+        return 0.0;
+    }
+    (buf.iter().take(n).map(|s| s * s).sum::<f32>() / n as f32).sqrt()
 }
 
 /// Mescola le voci degli altri. Ognuno ha il suo buffer e il suo volume.
@@ -127,6 +168,19 @@ impl Mixer {
 
     fn effects_done(&self) -> bool {
         self.effects.is_empty()
+    }
+
+    /// Pacchetti persi in rete (per le statistiche).
+    pub fn note_lost(&mut self, id: i64, n: u64) {
+        if n > 0 {
+            self.peers.entry(id).or_insert_with(PeerBuf::new).stats.lost += n;
+        }
+    }
+
+    /// Statistiche di ognuno: (persona, statistiche, obiettivo del buffer ms, buffer attuale ms).
+    pub fn stats(&self) -> Vec<(i64, PeerStats, usize, usize)> {
+        let ms = |n: usize| n * 1000 / RATE as usize;
+        self.peers.iter().map(|(id, p)| (*id, p.stats, ms(p.target), ms(p.buf.len()))).collect()
     }
 
     pub fn push(&mut self, id: i64, pcm: &[f32]) {
@@ -178,21 +232,29 @@ impl Mixer {
                     continue;
                 }
                 p.buffering = false;
+                p.fade_in = FADE;
             }
+            p.catch_up(out.len());
             let gain = self.gains.get(id).copied().unwrap_or(1.0);
-            let mut emptied = false;
-            for o in out.iter_mut() {
-                match p.next_sample() {
-                    Some(s) => *o += s * gain,
-                    None => {
-                        emptied = true;
-                        break;
-                    }
+            // se il buffer sta per finire, gli ultimi campioni sfumano: niente "clic"
+            let avail = p.buf.len();
+            let emptied = avail < out.len();
+            for (i, o) in out.iter_mut().enumerate() {
+                let Some(s) = p.buf.pop_front() else { break };
+                let mut g = gain;
+                if p.fade_in > 0 {
+                    g *= 1.0 - p.fade_in as f32 / FADE as f32;
+                    p.fade_in -= 1;
                 }
+                if emptied && avail - i <= FADE {
+                    g *= (avail - i) as f32 / FADE.min(avail) as f32;
+                }
+                *o += s * g;
             }
             if emptied {
                 p.buffering = true;
                 p.stable = 0;
+                p.stats.underruns += 1;
                 p.underrun_at = Some(std::time::Instant::now());
             } else {
                 p.stable += 1;
@@ -273,17 +335,35 @@ fn device_name(d: &cpal::Device) -> String {
         .unwrap_or_else(|_| "?".into())
 }
 
+/// Nomi senza doppioni, nell'ordine del sistema.
+fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Microfoni. Su Linux si usa PulseAudio/PipeWire (nomi veri dei dispositivi) e si
+/// tolgono i "monitor" delle uscite, che non sono microfoni.
 pub fn list_inputs() -> Vec<String> {
     let host = cpal::default_host();
     host.input_devices()
-        .map(|it| it.map(|d| device_name(&d)).collect())
+        .map(|it| {
+            unique(
+                it.map(|d| device_name(&d))
+                    .filter(|n| !n.starts_with("Monitor of ") && !n.starts_with("Monitor di ")),
+            )
+        })
         .unwrap_or_default()
 }
 
 pub fn list_outputs() -> Vec<String> {
     let host = cpal::default_host();
     host.output_devices()
-        .map(|it| it.map(|d| device_name(&d)).collect())
+        .map(|it| unique(it.map(|d| device_name(&d))))
         .unwrap_or_default()
 }
 
@@ -625,6 +705,39 @@ mod tests {
         (silent_chunks, m.peers[&1].buf.len())
     }
 
+    /// Una sinusoide che passa dal mixer con il mittente più veloce (il buffer cresce e va
+    /// recuperato) non deve avere scalini: sono quelli che fanno gracchiare la voce.
+    #[test]
+    fn catching_up_does_not_crackle() {
+        let mut m = Mixer::default();
+        let mut out = vec![0f32; FRAME / 2];
+        let mut phase = 0f32;
+        let step = std::f32::consts::TAU * 440.0 / RATE as f32;
+        let (mut p1, mut p2) = (0f32, 0f32);
+        let (mut jumps, mut played) = (0, 0);
+        for _ in 0..3000 {
+            // ogni 10 ms il mittente ne manda 10,5 (5% più veloce: il ritardo sale di continuo)
+            let pcm: Vec<f32> = (0..504).map(|_| { phase += step; phase.sin() * 0.5 }).collect();
+            m.push(1, &pcm);
+            m.mix(&mut out, false);
+            for &s in &out {
+                if s != 0.0 {
+                    played += 1;
+                    // differenza seconda: per questa sinusoide resta sotto 0,002; uno scalino
+                    // (campione saltato) la porta intorno a 0,03
+                    if played > 2 && (s - 2.0 * p1 + p2).abs() > 0.01 {
+                        jumps += 1;
+                    }
+                }
+                (p2, p1) = (p1, s);
+            }
+        }
+        let st = m.peers[&1].stats;
+        assert!(st.dropped_voice > 0, "doveva recuperare ritardo");
+        assert!(jumps <= st.dropped_voice as usize / 4, "scalini nell'audio: {jumps} su {} tagli", st.dropped_voice);
+        assert!(m.peers[&1].buf.len() < FRAME * 20, "il ritardo cresce comunque");
+    }
+
     #[test]
     fn mixer_rides_out_jitter_and_drift() {
         let (silent, _) = run(30, 1.0);
@@ -632,6 +745,14 @@ mod tests {
         // mittente un po' più veloce: il buffer non deve crescere senza limite
         let (_, left) = run(10, 0.99);
         assert!(left < FRAME * 12, "il ritardo cresce: {left} campioni");
+    }
+
+    #[test]
+    #[ignore = "serve una scheda audio"]
+    fn list_devices() {
+        eprintln!("sistema audio: {:?}", cpal::default_host().id());
+        eprintln!("ingressi: {:?}", list_inputs());
+        eprintln!("uscite: {:?}", list_outputs());
     }
 
     #[test]
