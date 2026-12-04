@@ -34,6 +34,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.window().set_size(slint::LogicalSize::new(1240.0, 780.0));
     zoom::init(&ui, config::Config::load().zoom());
     ui.on_tile_clicked(|key| video::clicked(&key));
+    ui.on_tile_fullscreen(|key| video::fullscreen(&key));
+    ui.on_exit_fullscreen(video::exit_fullscreen);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     rt.spawn(net::run(ui.as_weak(), rx));
     wire(&ui, tx);
@@ -91,8 +93,8 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
             }
         });
     }
-    on!(on_cycle_input, |d| Cmd::CycleInput(d));
-    on!(on_cycle_output, |d| Cmd::CycleOutput(d));
+    on!(on_list_devices, |input| Cmd::ListDevices(input));
+    on!(on_pick_device, |input, i| Cmd::PickDevice(input, i));
     on!(on_create_invite, | | Cmd::CreateInvite);
     on!(on_watch, |id, on| Cmd::Watch(id as i64, on));
     on!(on_toggle_cam, | | Cmd::ToggleCam);

@@ -143,6 +143,8 @@ component Sidebar inherits Rectangle {
     callback toggle-deaf();
     callback open-settings();
     callback member-menu(VMemberItem, length, length);
+    callback open-call();
+    in property <bool> call-view;
     callback watch(int, bool);
     callback toggle-cam();
     callback toggle-screen();
@@ -179,7 +181,7 @@ component Sidebar inherits Rectangle {
                 for c in root.channels: NavRow {
                     icon: @image-url("icons/hash.svg");
                     text: c.name;
-                    active: c.active && !root.settings-open;
+                    active: c.active && !root.settings-open && !root.call-view;
                     strong: c.unread;
                     badge: c.unread ? "nuovi" : "";
                     clicked => { root.select-channel(c.id); }
@@ -192,8 +194,9 @@ component Sidebar inherits Rectangle {
                         text: v.name;
                         active: v.joined;
                         badge: v.members.length > 0 ? v.members.length + "/8" : "";
-                        enabled: root.can-voice && !v.joined;
-                        clicked => { root.voice-join(v.id); }
+                        enabled: root.can-voice;
+                        // già dentro: apre la vista della chiamata
+                        clicked => { if v.joined { root.open-call(); } else { root.voice-join(v.id); } }
                     }
                     for m in v.members: Rectangle {
                         height: 30px;
@@ -291,6 +294,9 @@ component VideoTile inherits Rectangle {
     in property <bool> big;
     callback clicked();
     callback menu(int, length, length);
+    callback fullscreen();
+    // già a schermo intero: il pulsante fa uscire
+    in property <bool> is-fullscreen;
     background: #000000;
     border-radius: 6px;
     clip: true;
@@ -310,14 +316,37 @@ component VideoTile inherits Rectangle {
         background: #000000aa;
         label := Text { text: (root.tile.screen ? "schermo · " : "") + root.tile.name; color: T.head; font-size: 12px; }
     }
-    TouchArea {
+    tile-touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        double-clicked => { root.fullscreen(); }
         pointer-event(e) => {
             if e.button == PointerEventButton.right && e.kind == PointerEventKind.up {
                 root.menu(root.tile.uid, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }
+    }
+    // schermo intero: in alto a destra, si vede passando sopra il riquadro
+    if tile-touch.has-hover || fs-touch.has-hover || root.is-fullscreen: Rectangle {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        width: 34px;
+        height: 34px;
+        border-radius: 6px;
+        background: fs-touch.has-hover ? #000000dd : #00000099;
+        Image {
+            source: root.is-fullscreen ? @image-url("icons/minimize.svg") : @image-url("icons/maximize.svg");
+            width: 18px;
+            colorize: T.head;
+        }
+    }
+    fs-touch := TouchArea {
+        x: parent.width - 42px;
+        y: 8px;
+        width: 34px;
+        height: 34px;
+        mouse-cursor: pointer;
+        clicked => { root.fullscreen(); }
     }
 }
 
@@ -327,6 +356,7 @@ component Stage inherits Rectangle {
     in property <bool> has-main;
     callback tile-clicked(string);
     callback tile-menu(int, length, length);
+    callback tile-fullscreen(string);
     background: #141414;
     min-height: 240px;
     VerticalLayout {
@@ -337,8 +367,9 @@ component Stage inherits Rectangle {
             min-height: 160px;
             tile: root.main-tile;
             big: true;
-            clicked => { root.tile-clicked(root.main-tile.key); }
+            // un clic non fa niente: col doppio clic si va a schermo intero
             menu(id, x, y) => { root.tile-menu(id, x, y); }
+            fullscreen => { root.tile-fullscreen(root.main-tile.key); }
         }
         if root.tiles.length > 0: HorizontalLayout {
             spacing: 10px;
@@ -350,6 +381,7 @@ component Stage inherits Rectangle {
                 horizontal-stretch: 1;
                 clicked => { root.tile-clicked(t.key); }
                 menu(id, x, y) => { root.tile-menu(id, x, y); }
+                fullscreen => { root.tile-fullscreen(t.key); }
             }
         }
     }
@@ -578,8 +610,12 @@ component SettingsView inherits Rectangle {
     callback zoom-step(int);
     callback toggle-sounds();
     callback toggle-noise();
-    callback cycle-input(int);
-    callback cycle-output(int);
+    // scelta di microfono (true) o uscita (false): elenco riempito da Rust
+    in property <[string]> device-options;
+    in property <int> device-current: -1;
+    in-out property <bool> device-input;
+    callback list-devices(bool);
+    callback pick-device(bool, int);
     callback create-invite();
     callback logout();
     callback close();
@@ -688,12 +724,19 @@ component SettingsView inherits Rectangle {
                             Text { text: row.label; color: T.head; }
                             Text { text: row.value; color: T.title; font-size: 12px; overflow: elide; }
                         }
-                        IconBtn { icon: @image-url("icons/hash.svg"); visible: false; width: 0px; }
-                        Btn { text: "<"; y: (parent.height - self.height) / 2; clicked => { if i == 0 { root.cycle-input(-1); } else { root.cycle-output(-1); } } }
-                        Btn { text: ">"; y: (parent.height - self.height) / 2; clicked => { if i == 0 { root.cycle-input(1); } else { root.cycle-output(1); } } }
+                        Btn {
+                            text: "cambia ▾";
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                root.device-input = i == 0;
+                                root.list-devices(i == 0);
+                                devices.show();
+                            }
+                        }
                     }
                 }
                 Text { text: "Un dispositivo nuovo si usa dalla prossima volta che entri in un canale vocale. L'eco non viene ancora cancellata: meglio le cuffie."; color: T.dim; font-size: 12px; wrap: word-wrap; }
+
                 Rectangle {
                     height: 64px;
                     border-radius: 6px;
@@ -761,6 +804,48 @@ component SettingsView inherits Rectangle {
                     }
                 }
                 Text { text: "Hstle client nativo " + (root.version != "" ? root.version : "(compilato a mano)") + " · Rust + Slint" + (root.memory != "" ? " · " + root.memory : ""); color: T.dim; font-size: 12px; wrap: word-wrap; }
+            }
+        }
+    }
+
+    devices := PopupWindow {
+        x: (root.width - 420px) / 2;
+        y: 80px;
+        width: 420px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: T.bg-deep;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: T.line;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000088;
+            TouchArea {}
+            VerticalLayout {
+                padding: 10px;
+                spacing: 2px;
+                Text { text: root.device-input ? "Microfono" : "Uscita audio"; color: T.head; font-weight: 700; }
+                Rectangle { height: 6px; }
+                if root.device-options.length == 0: Text { text: "cerco i dispositivi..."; color: T.dim; }
+                for name[k] in root.device-options: Rectangle {
+                    height: 34px;
+                    border-radius: 4px;
+                    background: k == root.device-current ? T.select : dt.has-hover ? T.hover : transparent;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        Text {
+                            text: name;
+                            color: k == root.device-current ? T.title : T.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    dt := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.pick-device(root.device-input, k); devices.close(); }
+                    }
+                }
             }
         }
     }
@@ -843,6 +928,9 @@ export component AppWindow inherits Window {
     in property <bool> auto-update: true;
     in property <string> update-ready;
     in property <string> update-manual;
+    // vista della chiamata (video a tutto spazio) al posto della chat; video a schermo intero
+    in-out property <bool> call-view;
+    in-out property <bool> video-fullscreen;
 
     // menu del tasto destro su una persona della chiamata
     in-out property <VMemberItem> menu-member;
@@ -872,11 +960,15 @@ export component AppWindow inherits Window {
     callback toggle-sounds();
     callback toggle-share-audio();
     callback set-share-mode(int);
+    callback tile-fullscreen(string);
+    callback exit-fullscreen();
     callback toggle-auto-update();
     callback restart-app();
     callback open-update-page();
-    callback cycle-input(int);
-    callback cycle-output(int);
+    in property <[string]> device-options;
+    in property <int> device-current: -1;
+    callback list-devices(bool);
+    callback pick-device(bool, int);
     callback create-invite();
     callback watch(int, bool);
     callback tile-clicked(string);
@@ -903,6 +995,7 @@ export component AppWindow inherits Window {
     keys := FocusScope {
         init => { self.focus(); }
         capture-key-pressed(e) => {
+            if e.text == Key.Escape && root.video-fullscreen { root.exit-fullscreen(); return accept; }
             if e.modifiers.control && !e.modifiers.alt {
                 if e.text == "+" || e.text == "=" { root.zoom-step(1); return accept; }
                 if e.text == "-" { root.zoom-step(-1); return accept; }
@@ -946,7 +1039,9 @@ export component AppWindow inherits Window {
                 deaf: root.deaf;
                 can-voice: root.can-voice;
                 settings-open: root.settings-open;
-                select-channel(id) => { root.settings-open = false; root.select-channel(id); }
+                select-channel(id) => { root.settings-open = false; root.call-view = false; root.select-channel(id); }
+                call-view: root.call-view;
+                open-call => { root.settings-open = false; root.call-view = true; }
                 voice-join(id) => { root.voice-join(id); }
                 voice-leave => { root.voice-leave(); }
                 toggle-mute => { root.toggle-mute(); }
@@ -956,7 +1051,8 @@ export component AppWindow inherits Window {
                     if root.settings-open { root.open-settings(); }
                 }
                 member-menu(m, x, y) => { root.open-member-menu(m, x, y); }
-                watch(id, on) => { root.watch(id, on); }
+                // guardare una stream apre la vista della chiamata, dove si vede in grande
+                watch(id, on) => { root.watch(id, on); if on { root.call-view = true; } }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -996,8 +1092,8 @@ export component AppWindow inherits Window {
                         padding-left: 18px;
                         padding-right: 12px;
                         spacing: 10px;
-                        Image { source: @image-url("icons/hash.svg"); width: 20px; colorize: T.dim; }
-                        Text { text: root.chan-name; color: T.head; font-weight: 700; font-size: 16px; vertical-alignment: center; }
+                        Image { source: root.call-view ? @image-url("icons/speaker.svg") : @image-url("icons/hash.svg"); width: 20px; colorize: T.dim; }
+                        Text { text: root.call-view ? root.voice-name : root.chan-name; color: T.head; font-weight: 700; font-size: 16px; vertical-alignment: center; }
                         Text {
                             text: root.status;
                             color: root.status-bad ? T.bad : T.dim;
@@ -1017,16 +1113,40 @@ export component AppWindow inherits Window {
                     Rectangle { y: parent.height - 1px; height: 1px; background: #00000066; }
                 }
                 if root.has-main || root.tiles.length > 0: Stage {
-                    vertical-stretch: 3;
+                    vertical-stretch: root.call-view ? 1 : 3;
                     tiles: root.tiles;
                     main-tile: root.main-tile;
                     has-main: root.has-main;
                     tile-clicked(k) => { root.tile-clicked(k); }
                     tile-menu(id, x, y) => { root.tile-menu(id, x, y); }
+                    tile-fullscreen(k) => { root.tile-fullscreen(k); }
+                }
+                // vista della chiamata senza video: chi c'è
+                if root.call-view && !root.has-main && root.tiles.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    background: #141414;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 18px;
+                        for v in root.vchannels: VerticalLayout {
+                            if v.joined: HorizontalLayout {
+                                alignment: center;
+                                spacing: 18px;
+                                for m in v.members: VerticalLayout {
+                                    spacing: 8px;
+                                    Avatar { letter: m.letter; uid: m.id; tint: m.color; size: 88px; speaking: m.speaking; }
+                                    Text { text: m.name; color: m.speaking ? T.head : T.text; horizontal-alignment: center; overflow: elide; width: 88px; }
+                                }
+                            }
+                        }
+                        Text { text: root.in-voice ? "nessuna webcam o schermo condiviso" : "non sei in un canale vocale"; color: T.dim; font-size: 13px; horizontal-alignment: center; }
+                    }
                 }
                 chat := ChatView {
-                    vertical-stretch: 2;
-                    min-height: 200px;
+                    visible: !root.call-view;
+                    vertical-stretch: root.call-view ? 0 : 2;
+                    min-height: root.call-view ? 0px : 200px;
+                    max-height: root.call-view ? 0px : 100000px;
                     messages: root.messages;
                     can-send: root.can-send;
                     chan-name: root.chan-name;
@@ -1070,8 +1190,10 @@ export component AppWindow inherits Window {
             zoom-step(d) => { root.zoom-step(d); }
             toggle-sounds => { root.toggle-sounds(); }
             toggle-noise => { root.toggle-noise(); }
-            cycle-input(d) => { root.cycle-input(d); }
-            cycle-output(d) => { root.cycle-output(d); }
+            device-options: root.device-options;
+            device-current: root.device-current;
+            list-devices(input) => { root.list-devices(input); }
+            pick-device(input, i) => { root.pick-device(input, i); }
             create-invite => { root.create-invite(); }
             logout => { root.logout(); }
             close => { root.settings-open = false; }
@@ -1148,6 +1270,25 @@ export component AppWindow inherits Window {
         }
     }
 
+    // video a schermo intero: copre tutto (Esc o il pulsante in alto a destra per uscire)
+    if root.video-fullscreen && root.has-main: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000;
+        VideoTile {
+            width: parent.width;
+            height: parent.height;
+            border-radius: 0;
+            tile: root.main-tile;
+            big: true;
+            is-fullscreen: true;
+            fullscreen => { root.exit-fullscreen(); }
+            menu(id, x, y) => { root.tile-menu(id, x, y); }
+        }
+    }
+
     member-menu := PopupWindow {
         x: max(4px, min(root.menu-x, root.width - 280px));
         y: max(4px, min(root.menu-y, root.height - menu-box.preferred-height - 8px));
@@ -1211,6 +1352,7 @@ export component AppWindow inherits Window {
                     primary: !root.menu-member.watching;
                     clicked => {
                         root.watch(root.menu-member.id, !root.menu-member.watching);
+                        if !root.menu-member.watching { root.call-view = true; }
                         member-menu.close();
                     }
                 }

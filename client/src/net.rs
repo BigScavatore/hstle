@@ -63,8 +63,10 @@ pub enum Cmd {
     OpenUpdatePage,
     /// Lo zoom è cambiato (lo applica l'interfaccia): va solo salvato.
     SaveZoom(f32),
-    CycleInput(i32),
-    CycleOutput(i32),
+    /// Elenco dei microfoni (true) o delle uscite (false) da mostrare nel menu.
+    ListDevices(bool),
+    /// Scelta dal menu: posizione nell'elenco mostrato (0 = predefinito di sistema).
+    PickDevice(bool, i32),
     CreateInvite,
     /// Guardare (o smettere di guardare) lo schermo condiviso da una persona.
     Watch(i64, bool),
@@ -86,7 +88,7 @@ enum Ev {
     VoiceStarted(u64, Result<voice::Session, String>),
     Voice(VEvent),
     Invite(Result<String, String>),
-    Devices(bool, i32, Vec<String>),
+    Devices(bool, Vec<String>),
     /// Immagine del profilo scaricata (None = da togliere).
     Avatar(i64, i64, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>),
     Sources(Vec<media::SourceInfo>),
@@ -221,6 +223,8 @@ struct Client {
     update_done: bool,
     /// Pagina da cui scaricare a mano la versione nuova.
     update_page: String,
+    /// Dispositivi mostrati nel menu ("" = predefinito di sistema), per sapere cosa si è scelto.
+    dev_options: Vec<String>,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -254,6 +258,7 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         update_busy: false,
         update_done: false,
         update_page: String::new(),
+        dev_options: Vec::new(),
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
@@ -281,6 +286,10 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
             _ = tick.tick() => {
                 n = n.wrapping_add(1);
                 c.update_speaking();
+                // con HSTLE_DEBUG=1, ogni 10 s: come arriva la voce di ognuno
+                if n.is_multiple_of(67) && std::env::var_os("HSTLE_DEBUG").is_some() {
+                    c.log_audio_stats();
+                }
                 if n.is_multiple_of(13) {
                     c.update_memory();
                     if c.cfg_dirty {
@@ -581,6 +590,21 @@ impl Client {
             self.shared.mixer().play_effect(&pcm);
         } else {
             audio::play_standalone(pcm, self.cfg.output_device.clone());
+        }
+    }
+
+    fn log_audio_stats(&self) {
+        for (id, st, target, now) in self.shared.mixer().stats() {
+            let (who, what) = if id >= audio::SCREEN_AUDIO {
+                (id - audio::SCREEN_AUDIO, "audio della stream")
+            } else {
+                (id, "voce")
+            };
+            let name = self.member(who).map(|m| m.username.clone()).unwrap_or_else(|| who.to_string());
+            eprintln!(
+                "{what} di {name}: buffer {now} ms (obiettivo {target}), pacchetti persi {}, buchi {}, ritardo recuperato {} in silenzio / {} parlando",
+                st.lost, st.underruns, st.dropped_quiet, st.dropped_voice
+            );
         }
     }
 
@@ -1014,6 +1038,7 @@ impl Client {
         self.speaking.clear();
         self.watching.clear();
         self.shared.mixer().clear();
+        self.with_ui(|ui| ui.set_call_view(false));
         if was_in {
             self.play(Sound::Leave);
         }
@@ -1321,13 +1346,29 @@ impl Client {
                 self.cfg.zoom = Some(z);
                 self.cfg_dirty = true;
             }
-            Cmd::CycleInput(d) | Cmd::CycleOutput(d) => {
-                let input = matches!(cmd, Cmd::CycleInput(_));
+            Cmd::ListDevices(input) => {
+                self.dev_options.clear();
+                self.with_ui(|ui| {
+                    ui.set_device_options(ModelRc::default());
+                    ui.set_device_current(-1);
+                });
                 let ev = self.ev.clone();
                 tokio::task::spawn_blocking(move || {
                     let list = if input { audio::list_inputs() } else { audio::list_outputs() };
-                    let _ = ev.send(Ev::Devices(input, d, list));
+                    let _ = ev.send(Ev::Devices(input, list));
                 });
+            }
+            Cmd::PickDevice(input, i) => {
+                let Some(name) = self.dev_options.get(i.max(0) as usize).cloned() else { return };
+                let label = dev_label(&name);
+                if input {
+                    self.cfg.input_device = name;
+                    self.with_ui(move |ui| ui.set_input_device(label.into()));
+                } else {
+                    self.cfg.output_device = name;
+                    self.with_ui(move |ui| ui.set_output_device(label.into()));
+                }
+                self.cfg.save();
             }
             Cmd::Watch(id, on) => self.set_watch(id, on),
             Cmd::ToggleCam => self.toggle_cam(),
@@ -1517,23 +1558,32 @@ impl Client {
                 }
             }
             Ev::ProfileNote(note) => self.with_ui(move |ui| ui.set_profile_note(note.into())),
-            Ev::Devices(input, d, list) => {
-                let current = if input { &self.cfg.input_device } else { &self.cfg.output_device };
+            Ev::Devices(input, list) => {
+                let current = if input { self.cfg.input_device.clone() } else { self.cfg.output_device.clone() };
                 // posizione 0 = predefinito di sistema
                 let mut options = vec![String::new()];
                 options.extend(list);
-                let pos = options.iter().position(|n| n == current).unwrap_or(0) as i32;
-                let next = (pos + d).rem_euclid(options.len() as i32) as usize;
-                let name = options[next].clone();
-                let label = dev_label(&name);
-                if input {
-                    self.cfg.input_device = name;
-                    self.with_ui(move |ui| ui.set_input_device(label.into()));
-                } else {
-                    self.cfg.output_device = name;
-                    self.with_ui(move |ui| ui.set_output_device(label.into()));
+                // quello scelto in passato ma ora scollegato resta nell'elenco
+                let missing = !options.contains(&current);
+                if missing {
+                    options.push(current.clone());
                 }
-                self.cfg.save();
+                let pos = options.iter().position(|n| *n == current).unwrap_or(0) as i32;
+                let labels: Vec<SharedString> = options
+                    .iter()
+                    .map(|n| {
+                        let mut l = dev_label(n);
+                        if missing && *n == current {
+                            l.push_str(" (non collegato)");
+                        }
+                        l.into()
+                    })
+                    .collect();
+                self.dev_options = options;
+                self.with_ui(move |ui| {
+                    ui.set_device_options(ModelRc::new(VecModel::from(labels)));
+                    ui.set_device_current(pos);
+                });
             }
         }
     }

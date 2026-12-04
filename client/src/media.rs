@@ -187,8 +187,12 @@ pub fn start_screen(
     out: UnboundedSender<VideoOut>,
     preview: FrameSink,
 ) -> Result<Capture, String> {
-    // Prima prova: se la cattura non funziona lo diciamo subito.
-    grab(&target).map_err(|e| format!("impossibile catturare lo schermo: {e}"))?;
+    // Prima prova: se la cattura non funziona lo diciamo subito. Non su Wayland: lì ogni
+    // screenshot passa dal portale (lento, e può chiedere il permesso); lo schermo si sceglie
+    // nella finestra del sistema che compare all'avvio della condivisione.
+    if !(is_wayland() && matches!(target, Target::Monitor(_))) {
+        grab(&target).map_err(|e| format!("impossibile catturare lo schermo: {e}"))?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let ctx = Ctx {
         screen: true,
@@ -217,6 +221,13 @@ fn grab(target: &Target) -> Result<image::RgbaImage, String> {
     }
     .map_err(|e| e.to_string())?;
     Ok(img)
+}
+
+/// Sessione Wayland (GNOME, KDE, ... recenti): la cattura passa dai portali del desktop.
+fn is_wayland() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+            || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty()))
 }
 
 fn find_monitor(id: u32) -> Result<xcap::Monitor, String> {
@@ -428,11 +439,14 @@ fn screen_loop(ctx: Ctx, target: Target, mode: ShareMode) {
 /// Cattura continua. Su Windows e macOS, per gli schermi interi, usa la cattura video del
 /// sistema (DXGI / ScreenCaptureKit): molto più leggera che fare uno screenshot ogni volta.
 fn capture_loop(target: &Target, fps: u32, stop: &AtomicBool, latest: &Latest) {
-    #[cfg(any(windows, target_os = "macos"))]
+    // Windows: DXGI. Linux Wayland: ScreenCast via PipeWire (uno screenshot dal portale a ogni
+    // fotogramma costerebbe centinaia di millisecondi: la stream andrebbe a scatti).
     if let Target::Monitor(id) = target {
-        match record_monitor(*id, fps, stop, latest) {
-            Ok(()) => return,
-            Err(e) => eprintln!("cattura video del sistema non disponibile ({e}): uso gli screenshot"),
+        if cfg!(any(windows, target_os = "macos")) || is_wayland() {
+            match record_monitor(*id, fps, stop, latest) {
+                Ok(()) => return,
+                Err(e) => eprintln!("cattura video del sistema non disponibile ({e}): uso gli screenshot"),
+            }
         }
     }
     let period = Duration::from_secs_f64(1.0 / fps as f64);
@@ -458,12 +472,20 @@ fn capture_loop(target: &Target, fps: u32, stop: &AtomicBool, latest: &Latest) {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
 fn record_monitor(id: u32, fps: u32, stop: &AtomicBool, latest: &Latest) -> Result<(), String> {
     use std::sync::mpsc::RecvTimeoutError;
     let monitor = find_monitor(id)?;
-    let opts = xcap::VideoRecorderOptions::default().fps(fps).excludes_own_windows(false);
-    let (recorder, frames) = monitor.video_recorder_with_options(opts).map_err(|e| e.to_string())?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let (recorder, frames) = {
+        let opts = xcap::VideoRecorderOptions::default().fps(fps).excludes_own_windows(false);
+        monitor.video_recorder_with_options(opts).map_err(|e| e.to_string())?
+    };
+    // su Linux il ritmo lo decide il compositore; qui si tiene solo l'ultimo fotogramma
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (recorder, frames) = {
+        let _ = fps;
+        monitor.video_recorder().map_err(|e| e.to_string())?
+    };
     recorder.start().map_err(|e| e.to_string())?;
     let mut got_any = false;
     let started = Instant::now();

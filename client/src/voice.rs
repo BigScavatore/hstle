@@ -839,7 +839,7 @@ fn parse_candidate(line: &str) -> Option<Candidate> {
 /// l'ultimo perso si ricostruisce dal pacchetto attuale (FEC, che mandano sia i browser sia
 /// noi), gli altri si inventano (PLC). Senza, ogni pacchetto perso accorcia l'audio di
 /// 20 ms, il buffer si svuota e la voce va a scatti, come se l'altro si mutasse.
-fn decode_audio<'a>(dec: &mut opus::Decoder, next: &mut Option<u64>, time: u64, data: &[u8], buf: &'a mut [f32]) -> &'a [f32] {
+fn decode_audio<'a>(dec: &mut opus::Decoder, next: &mut Option<u64>, time: u64, data: &[u8], buf: &'a mut [f32], lost_count: &mut u64) -> &'a [f32] {
     const MAX_LOST: u64 = 5;
     let frame = audio::FRAME;
     let mut len = 0;
@@ -849,6 +849,7 @@ fn decode_audio<'a>(dec: &mut opus::Decoder, next: &mut Option<u64>, time: u64, 
         }
         let lost = time.saturating_sub(exp) / frame as u64;
         if (1..=MAX_LOST).contains(&lost) {
+            *lost_count += lost;
             for _ in 1..lost {
                 if let Ok(n) = dec.decode_float(&[], &mut buf[len..len + frame], false) {
                     len += n;
@@ -890,13 +891,19 @@ fn drain(net: &Net, shared: &Shared, id: i64, p: &mut Peer) -> Instant {
                 Event::MediaData(d) => match p.lanes.iter().position(|m| *m == d.mid) {
                     Some(0) => {
                         let t = d.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
-                        let pcm = decode_audio(&mut p.dec, &mut p.next_mic, t, &d.data, &mut pcm);
-                        shared.mixer().push(id, pcm);
+                        let mut lost = 0;
+                        let pcm = decode_audio(&mut p.dec, &mut p.next_mic, t, &d.data, &mut pcm, &mut lost);
+                        let mut mixer = shared.mixer();
+                        mixer.note_lost(id, lost);
+                        mixer.push(id, pcm);
                     }
                     Some(3) => {
                         let t = d.time.rebase(Frequency::FORTY_EIGHT_KHZ).numer();
-                        let pcm = decode_audio(&mut p.dec_sa, &mut p.next_sa, t, &d.data, &mut pcm);
-                        shared.mixer().push(id + audio::SCREEN_AUDIO, pcm);
+                        let mut lost = 0;
+                        let pcm = decode_audio(&mut p.dec_sa, &mut p.next_sa, t, &d.data, &mut pcm, &mut lost);
+                        let mut mixer = shared.mixer();
+                        mixer.note_lost(id + audio::SCREEN_AUDIO, lost);
+                        mixer.push(id + audio::SCREEN_AUDIO, pcm);
                     }
                     Some(lane @ (1 | 2)) => {
                         let screen = lane == 2;
@@ -1070,6 +1077,7 @@ mod tests {
         let mut next = None;
         let mut buf = vec![0f32; 5760 * 6];
         let mut total = 0;
+        let mut lost = 0;
         let mut out = [0u8; 1500];
         for i in 0..20u64 {
             let tone: Vec<f32> = (0..audio::FRAME).map(|k| ((i as usize * audio::FRAME + k) as f32 * 0.03).sin() * 0.4).collect();
@@ -1080,10 +1088,11 @@ mod tests {
             }
             let reps = if i == 12 { 2 } else { 1 };
             for _ in 0..reps {
-                total += decode_audio(&mut dec, &mut next, 1000 + i * audio::FRAME as u64, &out[..n], &mut buf).len();
+                total += decode_audio(&mut dec, &mut next, 1000 + i * audio::FRAME as u64, &out[..n], &mut buf, &mut lost).len();
             }
         }
         assert_eq!(total, 20 * audio::FRAME, "l'audio deve restare lungo 20 pacchetti");
+        assert_eq!(lost, 3);
     }
 
     #[test]
