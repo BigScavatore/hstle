@@ -29,6 +29,8 @@ pub struct Config {
     pub sounds: Option<bool>,
     /// Qualità della condivisione schermo: 0 fluidità, 1 bilanciata, 2 nitidezza.
     pub share_mode: Option<i32>,
+    /// Scaricare e installare da soli le versioni nuove.
+    pub auto_update: Option<bool>,
 }
 
 impl Config {
@@ -47,6 +49,10 @@ impl Config {
 
     pub fn share_mode(&self) -> crate::media::ShareMode {
         crate::media::ShareMode::from_index(self.share_mode.unwrap_or(1))
+    }
+
+    pub fn auto_update(&self) -> bool {
+        self.auto_update.unwrap_or(true)
     }
 
     pub fn sounds(&self) -> bool {

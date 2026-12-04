@@ -9,6 +9,7 @@ mod media;
 mod net;
 mod sounds;
 mod sysaudio;
+mod update;
 mod video;
 mod voice;
 mod zoom;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc::UnboundedSender;
 slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
+    update::remember_exe();
     // Due thread bastano: rete e voce sono leggere.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -76,6 +78,9 @@ fn wire(ui: &AppWindow, tx: UnboundedSender<Cmd>) {
     on!(on_toggle_sounds, | | Cmd::ToggleSounds);
     on!(on_toggle_share_audio, | | Cmd::ToggleShareAudio);
     on!(on_set_share_mode, |i| Cmd::SetShareMode(i));
+    on!(on_toggle_auto_update, | | Cmd::ToggleAutoUpdate);
+    on!(on_open_update_page, | | Cmd::OpenUpdatePage);
+    ui.on_restart_app(update::restart);
     {
         // Lo zoom si applica qui, sul thread dell'interfaccia; al task di rete va solo da salvare.
         let s = send.clone();

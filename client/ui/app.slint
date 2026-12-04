@@ -570,6 +570,9 @@ component SettingsView inherits Rectangle {
     in property <bool> can-invite;
     in property <string> invite-code;
     in property <string> memory;
+    in property <string> version;
+    in property <bool> auto-update: true;
+    callback toggle-auto-update();
     in property <int> zoom-percent: 100;
     in property <bool> sounds: true;
     callback zoom-step(int);
@@ -742,7 +745,22 @@ component SettingsView inherits Rectangle {
                 }
                 Rectangle { height: 16px; }
                 SectionLabel { text: "INFO"; }
-                Text { text: "Hstle client nativo · Rust + Slint" + (root.memory != "" ? " · " + root.memory : ""); color: T.dim; font-size: 12px; wrap: word-wrap; }
+                Rectangle {
+                    height: 64px;
+                    border-radius: 6px;
+                    background: T.field;
+                    HorizontalLayout {
+                        padding: 16px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: "Aggiornamenti automatici"; color: T.head; }
+                            Text { text: root.version != "" ? "si scaricano da soli e partono al riavvio" : "non per le versioni compilate a mano"; color: T.dim; font-size: 12px; }
+                        }
+                        Toggle { on: root.auto-update; y: (parent.height - self.height) / 2; toggled => { root.toggle-auto-update(); } }
+                    }
+                }
+                Text { text: "Hstle client nativo " + (root.version != "" ? root.version : "(compilato a mano)") + " · Rust + Slint" + (root.memory != "" ? " · " + root.memory : ""); color: T.dim; font-size: 12px; wrap: word-wrap; }
             }
         }
     }
@@ -820,6 +838,11 @@ export component AppWindow inherits Window {
     in property <bool> share-audio-supported;
     in property <string> share-audio-note;
     in property <int> share-mode: 1;
+    // aggiornamenti: versione di questa build, versione nuova installata o da scaricare a mano
+    in property <string> version;
+    in property <bool> auto-update: true;
+    in property <string> update-ready;
+    in property <string> update-manual;
 
     // menu del tasto destro su una persona della chiamata
     in-out property <VMemberItem> menu-member;
@@ -849,6 +872,9 @@ export component AppWindow inherits Window {
     callback toggle-sounds();
     callback toggle-share-audio();
     callback set-share-mode(int);
+    callback toggle-auto-update();
+    callback restart-app();
+    callback open-update-page();
     callback cycle-input(int);
     callback cycle-output(int);
     callback create-invite();
@@ -934,6 +960,35 @@ export component AppWindow inherits Window {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
+                // avviso di aggiornamento
+                if root.update-ready != "" || root.update-manual != "": Rectangle {
+                    height: 40px;
+                    background: T.title.with-alpha(0.16);
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 8px;
+                        spacing: 12px;
+                        Text {
+                            text: root.update-ready != ""
+                                ? "Hstle " + root.update-ready + " è installato: parte al prossimo avvio."
+                                : "C'è Hstle " + root.update-manual + ", ma non si è potuto installare da solo.";
+                            color: T.head;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Btn {
+                            text: root.update-ready != "" ? "riavvia ora" : "scarica";
+                            primary: true;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => {
+                                if root.update-ready != "" { root.restart-app(); } else { root.open-update-page(); }
+                            }
+                        }
+                    }
+                }
                 // barra del canale
                 Rectangle {
                     height: 56px;
@@ -1007,6 +1062,9 @@ export component AppWindow inherits Window {
             can-invite: root.can-invite;
             invite-code: root.invite-code;
             memory: root.memory;
+            version: root.version;
+            auto-update: root.auto-update;
+            toggle-auto-update => { root.toggle-auto-update(); }
             zoom-percent: root.zoom-percent;
             sounds: root.sounds;
             zoom-step(d) => { root.zoom-step(d); }

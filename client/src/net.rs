@@ -7,6 +7,7 @@ use crate::config::{self, Config};
 use crate::media;
 use crate::sounds::{self, Sound};
 use crate::sysaudio;
+use crate::update;
 use crate::video;
 use crate::voice::{self, VCmd, VEvent};
 use crate::{AppWindow, ChanItem, MemberItem, MsgItem, VChanItem, VMemberItem};
@@ -57,6 +58,9 @@ pub enum Cmd {
     ToggleShareAudio,
     /// Qualità della condivisione schermo (0 fluidità, 1 bilanciata, 2 nitidezza).
     SetShareMode(i32),
+    ToggleAutoUpdate,
+    /// Apre nel browser la pagina della versione nuova (quando non si è installata da sola).
+    OpenUpdatePage,
     /// Lo zoom è cambiato (lo applica l'interfaccia): va solo salvato.
     SaveZoom(f32),
     CycleInput(i32),
@@ -92,6 +96,7 @@ enum Ev {
     /// Audio del computer acceso durante una condivisione già in corso.
     ScreenAudio(u64, Result<sysaudio::SysAudio, String>),
     ProfileNote(String),
+    Update(Result<update::Found, String>),
 }
 
 // ---------- dati dal server ----------
@@ -211,6 +216,11 @@ struct Client {
     cfg_dirty: bool,
     /// Persona dell'ultimo menu aperto col tasto destro (per tenerlo aggiornato).
     menu_id: Option<i64>,
+    /// Controllo aggiornamenti in corso, o versione nuova già installata (non si ricontrolla).
+    update_busy: bool,
+    update_done: bool,
+    /// Pagina da cui scaricare a mano la versione nuova.
+    update_page: String,
 }
 
 pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
@@ -241,12 +251,20 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
         sources: Vec::new(),
         cfg_dirty: false,
         menu_id: None,
+        update_busy: false,
+        update_done: false,
+        update_page: String::new(),
     };
     c.init_ui();
     if !c.cfg.token.is_empty() {
         c.connect();
     }
     let mut tick = tokio::time::interval(Duration::from_millis(150));
+    // Aggiornamenti: il primo controllo poco dopo l'avvio, poi ogni 6 ore.
+    let mut updates = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(8),
+        Duration::from_secs(6 * 3600),
+    );
     let mut n: u32 = 0;
     loop {
         let reconnect = c.reconnect_at;
@@ -259,6 +277,7 @@ pub async fn run(ui: Weak<AppWindow>, mut cmds: UnboundedReceiver<Cmd>) {
             }
             },
             Some(ev) = ev_rx.recv() => c.on_ev(ev),
+            _ = updates.tick() => c.check_update(),
             _ = tick.tick() => {
                 n = n.wrapping_add(1);
                 c.update_speaking();
@@ -333,10 +352,14 @@ impl Client {
         let inp = dev_label(&self.cfg.input_device);
         let out = dev_label(&self.cfg.output_device);
         let sounds = self.cfg.sounds();
+        let auto_update = self.cfg.auto_update();
+        let version = update::VERSION.unwrap_or("").to_string();
         let share_audio = self.cfg.share_audio();
         let share_mode = self.cfg.share_mode().index();
         self.with_ui(move |ui| {
             ui.set_share_mode(share_mode);
+            ui.set_auto_update(auto_update);
+            ui.set_version(version.into());
             ui.set_sounds(sounds);
             ui.set_share_audio(share_audio);
             ui.set_share_audio_supported(sysaudio::supported());
@@ -559,6 +582,17 @@ impl Client {
         } else {
             audio::play_standalone(pcm, self.cfg.output_device.clone());
         }
+    }
+
+    fn check_update(&mut self) {
+        if !self.cfg.auto_update() || self.update_busy || self.update_done || update::VERSION.is_none() {
+            return;
+        }
+        self.update_busy = true;
+        let ev = self.ev.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = ev.send(Ev::Update(update::check_and_install()));
+        });
     }
 
     fn push_voice(&self) {
@@ -1275,6 +1309,14 @@ impl Client {
                 self.cfg.save();
                 self.with_ui(move |ui| ui.set_share_mode(i.clamp(0, 2)));
             }
+            Cmd::ToggleAutoUpdate => {
+                let on = !self.cfg.auto_update();
+                self.cfg.auto_update = Some(on);
+                self.cfg.save();
+                self.with_ui(move |ui| ui.set_auto_update(on));
+                self.check_update();
+            }
+            Cmd::OpenUpdatePage => open_url(&self.update_page),
             Cmd::SaveZoom(z) => {
                 self.cfg.zoom = Some(z);
                 self.cfg_dirty = true;
@@ -1459,6 +1501,21 @@ impl Client {
                 }
                 Err(e) => self.status(e, true),
             },
+            Ev::Update(r) => {
+                self.update_busy = false;
+                match r {
+                    Ok(update::Found::UpToDate) => {}
+                    Ok(update::Found::Installed(v)) => {
+                        self.update_done = true;
+                        self.with_ui(move |ui| ui.set_update_ready(v.into()));
+                    }
+                    Ok(update::Found::Manual { version, page }) => {
+                        self.update_page = page;
+                        self.with_ui(move |ui| ui.set_update_manual(version.into()));
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
             Ev::ProfileNote(note) => self.with_ui(move |ui| ui.set_profile_note(note.into())),
             Ev::Devices(input, d, list) => {
                 let current = if input { &self.cfg.input_device } else { &self.cfg.output_device };
@@ -1488,6 +1545,22 @@ impl State {
             Some(ch) => self.vmembers.iter().filter(|m| m.channel == ch).map(|m| m.id).collect(),
             None => HashSet::new(),
         };
+    }
+}
+
+/// Apre un indirizzo nel browser predefinito.
+fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        eprintln!("impossibile aprire il browser: {e}");
     }
 }
 
